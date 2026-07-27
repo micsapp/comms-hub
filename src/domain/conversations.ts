@@ -6,7 +6,19 @@ import { publish } from './events.js';
 const { conversations, conversationEvents, contacts, messages } = schema;
 
 export type AuthorType = 'contact' | 'ai' | 'agent' | 'system';
-export type ConversationState = 'open' | 'ai_active' | 'agent_active' | 'snoozed' | 'resolved';
+/**
+ * `awaiting_agent` exists because `open` did two jobs and one of them was wrong:
+ * it meant both "new, nobody has looked at this" and "escalated, waiting for a
+ * human" — and the AI answers in `open`. So a visitor was told "connecting you
+ * with a member of our team" and then kept talking to the bot.
+ */
+export type ConversationState =
+  | 'open'
+  | 'ai_active'
+  | 'agent_active'
+  | 'awaiting_agent'
+  | 'snoozed'
+  | 'resolved';
 
 type DomainEventType =
   | 'message.created'

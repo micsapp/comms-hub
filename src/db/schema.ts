@@ -88,6 +88,35 @@ export const contacts = sqliteTable(
   (t) => [index('contacts_org_idx').on(t.orgId)],
 );
 
+/**
+ * A visitor's credential.
+ *
+ * Deliberately bound to the *contact*, not to a conversation: the widget's
+ * "resume an earlier conversation" feature needs one credential to cover every
+ * thread a visitor has had, and scoping per conversation would hand out a
+ * growing pile of tokens for no gain.
+ *
+ * Same shape and same rules as `sessions` — the client holds a random token,
+ * the database holds only its SHA-256, so a dump yields nothing usable. Long
+ * TTL because a support visitor legitimately returns weeks later, and the
+ * credential is a convenience for them rather than a key to anything privileged.
+ */
+export const contactTokens = sqliteTable(
+  'contact_tokens',
+  {
+    id: id(),
+    contactId: text('contact_id').notNull().references(() => contacts.id),
+    tokenHash: text('token_hash').notNull(),
+    expiresAt: integer('expires_at').notNull(),
+    lastSeenAt: integer('last_seen_at').notNull().default(sql`(unixepoch() * 1000)`),
+    createdAt: now(),
+  },
+  (t) => [
+    uniqueIndex('contact_tokens_hash_idx').on(t.tokenHash),
+    index('contact_tokens_contact_idx').on(t.contactId),
+  ],
+);
+
 export const inboxes = sqliteTable(
   'inboxes',
   {

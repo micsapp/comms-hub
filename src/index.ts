@@ -9,6 +9,7 @@ import { apiRoutes } from './routes/api.js';
 import { authRoutes } from './routes/auth.js';
 import { loadUser } from './auth/middleware.js';
 import { purgeExpired } from './auth/sessions.js';
+import { purgeExpiredVisitorTokens } from './auth/visitor.js';
 import { attachRealtime } from './realtime/gateway.js';
 import './db/client.js';
 
@@ -59,6 +60,7 @@ attachRealtime(app.server);
 // Expired rows would otherwise accumulate forever; hourly is plenty.
 const purgeTimer = setInterval(() => {
   purgeExpired().catch((err) => app.log.warn({ err }, 'session purge failed'));
+  purgeExpiredVisitorTokens().catch((err) => app.log.warn({ err }, 'visitor token purge failed'));
 }, 60 * 60 * 1000);
 purgeTimer.unref();
 

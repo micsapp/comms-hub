@@ -24,6 +24,11 @@
   .msg.contact { background:var(--me); align-self:flex-end; border-bottom-right-radius:3px; }
   .msg.ai, .msg.agent { background:var(--ai); align-self:flex-start; border-bottom-left-radius:3px; }
   .msg.system { background:var(--sys); align-self:center; font-size:12px; color:#e8d9a8; text-align:center; }
+  /* Links inside bubbles: underlined so they read as links on both the blue
+     visitor bubble and the dark assistant one, and wrapping so a long node URL
+     cannot push the bubble past the panel. */
+  .msg a { color:inherit; text-decoration:underline; text-underline-offset:2px; word-break:break-all; }
+  .msg.ai a, .msg.agent a { color:#8ab6f0; }
   .who { font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin-bottom:2px; }
   form { display:flex; gap:8px; padding:12px 16px; border-top:1px solid var(--line); }
   input { flex:1; background:#0c0e12; border:1px solid var(--line); color:var(--text);

@@ -38,6 +38,7 @@
   button.btn { background:var(--accent); color:#fff; border:0; border-radius:7px; padding:7px 13px;
                font:inherit; font-size:13px; cursor:pointer; }
   button.btn:hover { filter:brightness(1.12); }
+  button:disabled { opacity:.45; cursor:not-allowed; filter:none !important; }
   button.ghost { background:transparent; border:1px solid var(--line); color:var(--dim); }
   button.ghost:hover { color:var(--text); }
   button.danger { background:transparent; border:1px solid #5a2f2f; color:var(--bad); }
@@ -103,7 +104,7 @@
   <span class="links" id="identity" style="margin-left:auto"></span>
   <span class="links">
     <a href="/example" target="_blank">demo ↗</a>
-    <a href="/agent.html" target="_blank">agent ↗</a>
+    <a href="/agent.html" target="_blank" id="agent-link">agent ↗</a>
     <a href="/widget.html" target="_blank">widget ↗</a>
   </span>
 </header>

@@ -18,6 +18,7 @@ import { db, schema } from '../db/client.js';
 import { hashPassword } from '../auth/passwords.js';
 import { requireRole, requireWrite } from '../auth/middleware.js';
 import { revokeAllForUser } from '../auth/sessions.js';
+import { getProvider, listProviders } from '../ai/registry.js';
 
 const Role = z.enum(['admin', 'supervisor', 'agent', 'readonly']);
 
@@ -38,6 +39,27 @@ export async function adminRoutes(app: FastifyInstance) {
   // One gate for the whole router — no route can forget to opt in.
   app.addHook('preHandler', requireRole('admin'));
   app.addHook('preHandler', requireWrite());
+
+  // --- AI providers ------------------------------------------------------
+
+  app.get('/api/admin/providers', async () => listProviders().map((provider) => ({ id: provider.id })));
+
+  app.get('/api/admin/providers/:id/models', async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    let provider;
+    try {
+      provider = getProvider(id);
+    } catch {
+      return reply.code(404).send({ error: 'unknown_provider' });
+    }
+
+    try {
+      return { provider: id, models: await provider.listModels() };
+    } catch (err) {
+      req.log.warn({ err, provider: id }, 'could not list provider models');
+      return reply.code(502).send({ error: 'provider_unavailable', provider: id });
+    }
+  });
 
   // --- overview ----------------------------------------------------------
 
@@ -314,7 +336,10 @@ export async function adminRoutes(app: FastifyInstance) {
     if (!(await exists(schema.orgs, eq(schema.orgs.id, body.orgId)))) {
       return reply.code(400).send({ error: 'unknown_org' });
     }
-    if (body.assistantId && !(await exists(schema.assistants, eq(schema.assistants.id, body.assistantId)))) {
+    if (body.assistantId && !(await exists(
+      schema.assistants,
+      and(eq(schema.assistants.id, body.assistantId), eq(schema.assistants.orgId, body.orgId)),
+    ))) {
       return reply.code(400).send({ error: 'unknown_assistant' });
     }
 
@@ -335,11 +360,15 @@ export async function adminRoutes(app: FastifyInstance) {
       .object({ name: z.string().min(1).optional(), assistantId: z.string().nullable().optional() })
       .parse(req.body);
     if (!Object.keys(body).length) return reply.code(400).send({ error: 'no_fields' });
-    if (body.assistantId && !(await exists(schema.assistants, eq(schema.assistants.id, body.assistantId)))) {
+    const [inbox] = await db.select().from(schema.inboxes).where(eq(schema.inboxes.id, id)).limit(1);
+    if (!inbox) return reply.code(404).send({ error: 'not_found' });
+    if (body.assistantId && !(await exists(
+      schema.assistants,
+      and(eq(schema.assistants.id, body.assistantId), eq(schema.assistants.orgId, inbox.orgId)),
+    ))) {
       return reply.code(400).send({ error: 'unknown_assistant' });
     }
     const [row] = await db.update(schema.inboxes).set(body).where(eq(schema.inboxes.id, id)).returning();
-    if (!row) return reply.code(404).send({ error: 'not_found' });
     return row;
   });
 

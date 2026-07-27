@@ -1,7 +1,11 @@
 /* Minimal agent workspace. Proves the handoff contract; the real three-pane,
    keyboard-first workspace is M0/M2 work in Next.js. */
 
-const ORG_ID = 'org_micstec';
+/* Which org's queue this workspace shows. Overridable per tab so an agent can
+   open the FGOA queue at /agent.html?org=org_fgoa — the seeded default is the
+   Micstec queue, which is all this page could ever show before there was a
+   second org. The real workspace gets a switcher; this is one line. */
+const ORG_ID = new URLSearchParams(location.search).get('org') || 'org_micstec';
 
 const el = {
   queue: document.getElementById('queue'),
@@ -12,6 +16,10 @@ const el = {
   input: document.getElementById('input'),
   private: document.getElementById('private'),
   ctx: document.getElementById('ctx'),
+  cpForm: document.getElementById('cp-form'),
+  cpQuestion: document.getElementById('cp-q'),
+  cpDraft: document.getElementById('cp-draft'),
+  cpOut: document.getElementById('cp-out'),
 };
 
 let me = null;          // the signed-in staff user
@@ -25,7 +33,9 @@ let streaming = null;
 const rendered = new Set();
 let streamedBubble = null;
 
-const socket = io('/agent');
+/* The session cookie travels with the handshake; the namespace rejects anyone
+   without a staff session. */
+const socket = io('/agent', { withCredentials: true });
 socket.on('connect', () => socket.emit('join', { orgId: ORG_ID }));
 
 socket.on('event', (e) => {
@@ -52,7 +62,7 @@ socket.on('event', (e) => {
     const m = e.payload.message;
     if (m.id && rendered.has(m.id)) return;
     if (m.authorType === 'ai' && streamedBubble) {
-      streamedBubble.body.textContent = m.body;
+      renderRich(streamedBubble.body, m.body);
       streamedBubble = null;
       if (m.id) rendered.add(m.id);
       return;
@@ -102,7 +112,13 @@ function renderIdentity() {
 }
 
 async function refreshQueue() {
-  const convs = await (await get(`/api/agent/conversations?orgId=${ORG_ID}`)).json();
+  const res = await get(`/api/agent/conversations?orgId=${encodeURIComponent(ORG_ID)}`);
+  if (!res.ok) {
+    el.count.textContent = '0';
+    el.queue.innerHTML = `<div class="empty">${res.status === 404 ? 'You do not have access to this organization.' : 'Could not load this queue.'}</div>`;
+    return;
+  }
+  const convs = await res.json();
   el.count.textContent = convs.length;
   el.queue.innerHTML = '';
 
@@ -144,6 +160,45 @@ async function open(id) {
   refreshQueue();
 }
 
+/**
+ * Renders message text with working links.
+ *
+ * The model emits links two ways — bare URLs and markdown `[title](url)` — and
+ * both arrived as literal text, so a visitor had to select and copy a URL to
+ * use it. Built with createElement and text nodes rather than innerHTML: this
+ * string is model output derived from visitor input and is never parsed as
+ * markup.
+ */
+function renderRich(el, text) {
+  el.textContent = '';
+
+  // Markdown links first, so their URL is not also caught by the bare matcher.
+  const pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"'\u3002\uff0c\uff09)]+)/g;
+  let last = 0;
+  let match;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) el.appendChild(document.createTextNode(text.slice(last, match.index)));
+
+    const url = match[2] || match[3];
+    const label = match[1] || url;
+    // Trailing sentence punctuation is not part of the URL.
+    const trimmed = url.replace(/[.,;:!?]+$/, '');
+
+    const a = document.createElement('a');
+    a.href = trimmed;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = label;
+    el.appendChild(a);
+
+    if (trimmed !== url) el.appendChild(document.createTextNode(url.slice(trimmed.length)));
+    last = pattern.lastIndex;
+  }
+
+  if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+}
+
 function addMessage(m, isStream = false) {
   if (m.id) rendered.add(m.id);
   const wrap = document.createElement('div');
@@ -156,7 +211,7 @@ function addMessage(m, isStream = false) {
     wrap.appendChild(who);
   }
   const body = document.createElement('span');
-  body.textContent = m.body;
+  renderRich(body, m.body);
   wrap.appendChild(body);
   el.thread.appendChild(wrap);
   return { el: wrap, body };
@@ -181,6 +236,85 @@ function renderContext(conv) {
     .join('');
 }
 
+/* --- copilot -------------------------------------------------------------
+   Assists the agent; never speaks to the visitor. The draft goes into the
+   reply box so it is edited and sent deliberately, which keeps every message
+   in the thread something a human actually chose to say. */
+
+let copilotBusy = false;
+
+async function runCopilot(question) {
+  if (!current || copilotBusy) return;
+
+  copilotBusy = true;
+  el.cpDraft.disabled = true;
+  el.cpOut.innerHTML = '<span class="cp-busy">thinking…</span>';
+
+  try {
+    const res = await fetch(`/api/agent/conversations/${current.id}/copilot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ question }),
+    });
+
+    if (!res.ok) {
+      el.cpOut.innerHTML = `<span class="cp-err">copilot failed (${res.status})</span>`;
+      return;
+    }
+
+    renderCopilot(await res.json());
+  } catch (err) {
+    el.cpOut.innerHTML = `<span class="cp-err">${err.message}</span>`;
+  } finally {
+    copilotBusy = false;
+    el.cpDraft.disabled = false;
+  }
+}
+
+function renderCopilot({ answer, toolCalls, empty }) {
+  el.cpOut.innerHTML = '';
+
+  // Which lookups ran, and whether they worked. An agent deciding whether to
+  // trust a suggestion needs to know it came from a search that succeeded.
+  if (toolCalls?.length) {
+    const tools = document.createElement('div');
+    tools.className = 'cp-tools';
+    tools.textContent = toolCalls
+      .map((t) => `${t.ok ? '✓' : '✗'} ${t.name}(${Object.values(t.arguments).join(', ')})`)
+      .join('  ·  ');
+    el.cpOut.appendChild(tools);
+  }
+
+  if (empty || !answer) {
+    el.cpOut.insertAdjacentHTML('beforeend', '<span class="cp-hint">no suggestion</span>');
+    return;
+  }
+
+  // textContent, not innerHTML: this string contains model output derived from
+  // visitor messages, and it is not going to be parsed as markup here.
+  const box = document.createElement('div');
+  box.className = 'cp-answer';
+  box.textContent = answer;
+  el.cpOut.appendChild(box);
+
+  const insert = document.createElement('button');
+  insert.className = 'ghost';
+  insert.textContent = 'Insert into reply';
+  insert.onclick = () => {
+    el.input.value = answer;
+    el.input.focus();
+  };
+  el.cpOut.appendChild(insert);
+}
+
+el.cpDraft.onclick = () => runCopilot('');
+
+el.cpForm.onsubmit = (e) => {
+  e.preventDefault();
+  const q = el.cpQuestion.value.trim();
+  if (q) runCopilot(q);
+};
+
 el.form.onsubmit = async (e) => {
   e.preventDefault();
   const text = el.input.value.trim();
@@ -191,8 +325,6 @@ el.form.onsubmit = async (e) => {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       body: text,
-      authorType: 'agent',
-      authorId: agentId,
       isPrivate: el.private.checked,
     }),
   });

@@ -340,11 +340,47 @@ function passwordForm(u) {
   });
 }
 
-function assistantForm(a) {
+async function assistantForm(a) {
+  let providers = [];
+  try {
+    providers = await api('/providers');
+  } catch (e) {
+    toast(`Could not load AI providers: ${e.message}`, true);
+  }
+
+  const initialProvider = a?.provider ?? providers[0]?.id ?? 'ollama';
+  if (!providers.some((p) => p.id === initialProvider)) providers.unshift({ id: initialProvider });
+
+  async function modelsFor(provider) {
+    try {
+      return (await api(`/providers/${encodeURIComponent(provider)}/models`)).models;
+    } catch (e) {
+      toast(`Could not load ${provider} models: ${e.message}`, true);
+      return [];
+    }
+  }
+
+  const initialModels = await modelsFor(initialProvider);
+  const initialModel = a?.model
+    ?? initialModels.find((m) => m.id === 'gemma4:latest')?.id
+    ?? initialModels[0]?.id
+    ?? '';
+
+  const modelOptions = (models, selected) => {
+    const options = models.map((m) => [m.id, m.label]);
+    if (selected && !models.some((m) => m.id === selected)) {
+      options.unshift([selected, `${selected} (currently configured)`]);
+    }
+    return options.length ? options : [['', '— no models available —']];
+  };
+
   form(a ? 'Edit assistant' : 'Add assistant', [
     { key: 'name', label: 'Name', value: a?.name },
-    { key: 'provider', label: 'Provider', value: a?.provider ?? 'ollama' },
-    { key: 'model', label: 'Model', value: a?.model ?? 'gemma4' },
+    { key: 'provider', label: 'Provider', type: 'select', value: initialProvider,
+      options: providers.map((p) => p.id) },
+    { key: 'model', label: 'Model', type: 'select', value: initialModel,
+      options: modelOptions(initialModels, initialModel),
+      hint: 'Loaded live from the selected provider.' },
     { key: 'systemPrompt', label: 'System prompt', type: 'textarea', value: a?.systemPrompt },
     { key: 'params', label: 'Params (JSON)', type: 'textarea', value: a?.params ?? '{"temperature":0.3,"maxTokens":160,"think":false}',
       hint: 'temperature, maxTokens, think — think:false is required for reasoning models, or the token budget goes to hidden thinking and the reply comes back empty.' },
@@ -357,6 +393,27 @@ function assistantForm(a) {
     toast(a ? 'Assistant updated' : 'Assistant created');
     render();
   });
+
+  const providerSelect = el.modal.querySelector('[name="provider"]');
+  const modelSelect = el.modal.querySelector('[name="model"]');
+  const saveButton = el.modal.querySelector('#save');
+  providerSelect.onchange = async () => {
+    const previous = modelSelect.value;
+    modelSelect.disabled = true;
+    saveButton.disabled = true;
+    modelSelect.innerHTML = '<option>Loading models…</option>';
+    const models = await modelsFor(providerSelect.value);
+    const selected = models.some((m) => m.id === previous) ? previous : (models[0]?.id ?? '');
+    modelSelect.innerHTML = modelOptions(models, selected)
+      .map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`)
+      .join('');
+    modelSelect.value = selected;
+    modelSelect.disabled = models.length === 0;
+    saveButton.disabled = selected === '';
+  };
+
+  modelSelect.disabled = initialModels.length === 0 && !initialModel;
+  saveButton.disabled = initialModel === '';
 }
 
 function inboxForm(i, assistants) {
@@ -423,11 +480,18 @@ async function loadOrgs() {
     el.org.value = orgId;
     localStorage.setItem('ch_admin_org', orgId);
   }
+  syncAgentLink();
+}
+
+function syncAgentLink() {
+  const link = document.getElementById('agent-link');
+  if (link) link.href = orgId ? `/agent.html?org=${encodeURIComponent(orgId)}` : '/agent.html';
 }
 
 el.org.onchange = () => {
   orgId = el.org.value;
   localStorage.setItem('ch_admin_org', orgId);
+  syncAgentLink();
   render();
 };
 

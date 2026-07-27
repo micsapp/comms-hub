@@ -1,8 +1,13 @@
 /* End-user widget. Vanilla on purpose for the slice — the real embeddable build
    (Preact, <40KB gz, single script tag) lands with M0 proper. */
 
-const ORG_ID = 'org_micstec';
-const INBOX_ID = 'inbox_support';
+/* Which channel this widget talks to. Overridable per URL so one page can serve
+   several sites during testing: /widget.html?org=org_fgoa&inbox=inbox_fgoa.
+   A real embed pins these at build time; the seeded Micstec pair stays the
+   default so existing links keep working. */
+const params = new URLSearchParams(location.search);
+const ORG_ID = params.get('org') || 'org_micstec';
+const INBOX_ID = params.get('inbox') || 'inbox_support';
 
 const el = {
   log: document.getElementById('log'),
@@ -18,6 +23,12 @@ const el = {
 // Once identified (M1) the same contact merges across devices.
 let contactId = localStorage.getItem('ch_contact_id') || null;
 let conversationId = localStorage.getItem('ch_conversation_id') || null;
+/* The visitor's credential. Issued on the first conversation and reused after,
+   it is what proves this browser owns the threads it asks for — a conversation
+   id alone is no longer enough. Kept in localStorage rather than a cookie so an
+   iframe embed on another domain is unaffected by cookie partitioning, and so
+   there is no CSRF surface: a custom header cannot be forged cross-site. */
+let visitorToken = localStorage.getItem('ch_visitor_token') || null;
 let lastSeq = 0;
 let streaming = null;
 
@@ -40,7 +51,17 @@ function resetRenderState() {
   streamedBubble = null;
 }
 
-const socket = io('/widget');
+/** Every visitor request carries the token, once there is one. */
+function authFetch(url, init = {}) {
+  const headers = { ...(init.headers || {}) };
+  if (visitorToken) headers['X-Visitor-Token'] = visitorToken;
+  return fetch(url, { ...init, headers });
+}
+
+/* The socket authenticates at the handshake, so it cannot connect before the
+   first conversation exists. connect() is called again once a token arrives. */
+const socket = io('/widget', { autoConnect: false, auth: (cb) => cb({ token: visitorToken }) });
+if (visitorToken) socket.connect();
 
 socket.on('connect', () => {
   setState('connected');
@@ -78,7 +99,7 @@ socket.on('event', (e) => {
     // bubble rather than drawing a second copy. `streaming` is null by now —
     // the stream's 'end' arrives before the message is persisted.
     if (m.authorType === 'ai' && streamedBubble) {
-      streamedBubble.body.textContent = m.body;
+      renderRich(streamedBubble.body, m.body);
       streamedBubble = null;
       if (m.id) rendered.add(m.id);
       return;
@@ -104,6 +125,45 @@ socket.on('event', (e) => {
 
 function setState(s) { el.state.textContent = s; }
 
+/**
+ * Renders message text with working links.
+ *
+ * The model emits links two ways — bare URLs and markdown `[title](url)` — and
+ * both arrived as literal text, so a visitor had to select and copy a URL to
+ * use it. Built with createElement and text nodes rather than innerHTML: this
+ * string is model output derived from visitor input and is never parsed as
+ * markup.
+ */
+function renderRich(el, text) {
+  el.textContent = '';
+
+  // Markdown links first, so their URL is not also caught by the bare matcher.
+  const pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"'\u3002\uff0c\uff09)]+)/g;
+  let last = 0;
+  let match;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) el.appendChild(document.createTextNode(text.slice(last, match.index)));
+
+    const url = match[2] || match[3];
+    const label = match[1] || url;
+    // Trailing sentence punctuation is not part of the URL.
+    const trimmed = url.replace(/[.,;:!?]+$/, '');
+
+    const a = document.createElement('a');
+    a.href = trimmed;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = label;
+    el.appendChild(a);
+
+    if (trimmed !== url) el.appendChild(document.createTextNode(url.slice(trimmed.length)));
+    last = pattern.lastIndex;
+  }
+
+  if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+}
+
 function addMessage(m, isStream = false) {
   if (m.id) rendered.add(m.id);
   const wrap = document.createElement('div');
@@ -117,7 +177,7 @@ function addMessage(m, isStream = false) {
     wrap.appendChild(who);
   }
   const body = document.createElement('span');
-  body.textContent = m.body;
+  renderRich(body, m.body);
   wrap.appendChild(body);
   el.log.appendChild(wrap);
   return { el: wrap, body };
@@ -127,7 +187,7 @@ function scroll() { el.log.scrollTop = el.log.scrollHeight; }
 
 async function joinAndReplay() {
   socket.emit('join', { conversationId });
-  const res = await fetch(`/api/conversations/${conversationId}`);
+  const res = await authFetch(`/api/conversations/${conversationId}`);
   if (!res.ok) { resetConversation(); return; }
   const conv = await res.json();
   contactId = conv.contactId;
@@ -148,17 +208,24 @@ function resetConversation() {
 }
 
 async function startConversation(firstMessage) {
-  const res = await fetch('/api/conversations', {
+  const res = await authFetch('/api/conversations', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       orgId: ORG_ID,
       inboxId: INBOX_ID,
-      ...(contactId ? { contactId } : {}),
       ...(firstMessage ? { message: firstMessage } : {}),
     }),
   });
   const conv = await res.json();
+
+  // Issued only when this browser had no valid token; on a return visit the
+  // server stays silent and the stored one keeps working.
+  if (conv.visitorToken) {
+    visitorToken = conv.visitorToken;
+    localStorage.setItem('ch_visitor_token', visitorToken);
+    if (!socket.connected) socket.connect();
+  }
   conversationId = conv.id;
   contactId = conv.contactId;
   localStorage.setItem('ch_conversation_id', conversationId);
@@ -184,10 +251,12 @@ async function send(text) {
   pendingContact.push({ body: text, el: echo.el });
   scroll();
 
-  const res = await fetch(`/api/conversations/${conversationId}/messages`, {
+  // authorType/authorId are no longer sent: the server assigns authorship from
+  // the token, so a client cannot post as an agent.
+  const res = await authFetch(`/api/conversations/${conversationId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ body: text, authorType: 'contact', authorId: contactId }),
+    body: JSON.stringify({ body: text }),
   });
 
   // The event usually wins this race and has already reconciled; claiming the
@@ -201,7 +270,10 @@ async function send(text) {
 /** "Continue with an existing conversation" — the resume requirement. */
 async function refreshConversationList() {
   if (!contactId) return;
-  const res = await fetch(`/api/contacts/${contactId}/conversations`);
+  const res = await authFetch(`/api/contacts/${contactId}/conversations`);
+  // A stored contact id without a valid token is a browser upgrading from the
+  // pre-token widget: nothing to list, and the next message mints a fresh one.
+  if (!res.ok) return;
   const convs = await res.json();
   el.convs.innerHTML = '';
   convs.slice(0, 6).forEach((c) => {

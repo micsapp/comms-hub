@@ -5,6 +5,7 @@ import { config } from '../config.js';
 import { appendMessage, getConversation, listMessages, setState } from '../domain/conversations.js';
 import { publish } from '../domain/events.js';
 import { getProvider } from './registry.js';
+import { linkFooter, parseRetrievalConfig, retrieve } from './retrieval.js';
 import type { ChatMessage } from './provider.js';
 
 const { assistants, inboxes, aiTurns } = schema;
@@ -34,8 +35,33 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
 
   await setState(conversationId, 'ai_active');
 
+  // `params` carries both generation settings and orchestration settings. Pull
+  // them apart here rather than spreading the whole object into the provider
+  // call, or `retrieval` ends up in the Ollama request body.
+  const { retrieval, ...generation } = JSON.parse(assistant.params || '{}') as {
+    temperature?: number;
+    maxTokens?: number;
+    think?: boolean;
+    retrieval?: unknown;
+  };
+
+  // Retrieval is opt-in per assistant, so an assistant without a `retrieval`
+  // key follows exactly the path it did before this existed.
+  const retrievalConfig = parseRetrievalConfig(retrieval);
+  const grounding = retrievalConfig && lastUser
+    ? await retrieve(retrievalConfig, lastUser.body)
+    : null;
+
+  // Appended to the system prompt rather than pushed as a late message: every
+  // chat template renders the leading system turn, while a system message in
+  // the middle of a conversation is template-dependent and silently dropped by
+  // some of them.
+  const systemPrompt = grounding
+    ? `${assistant.systemPrompt}\n\n${grounding.block}`
+    : assistant.systemPrompt;
+
   const messages: ChatMessage[] = [
-    { role: 'system', content: assistant.systemPrompt },
+    { role: 'system', content: systemPrompt },
     ...history.slice(-config.ai.historyLimit).map(toChatMessage),
   ];
 
@@ -61,11 +87,7 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
     for await (const chunk of provider.chat({
       messages,
       model: assistant.model,
-      ...(JSON.parse(assistant.params || '{}') as {
-        temperature?: number;
-        maxTokens?: number;
-        think?: boolean;
-      }),
+      ...generation,
     })) {
       if (chunk.type === 'delta') {
         text += chunk.text;
@@ -103,11 +125,14 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
     return;
   }
 
+  // Guarantee something clickable when the turn was grounded.
+  const body = text.trim() + (grounding ? linkFooter(grounding.results, text) : '');
+
   const message = await appendMessage({
     conversationId,
     authorType: 'ai',
     authorId: assistant.id,
-    body: text.trim(),
+    body,
   });
 
   await recordTurn({
@@ -147,7 +172,9 @@ async function escalate(
     authorType: 'system',
     body: "Connecting you with a member of our team — they'll have the full conversation.",
   });
-  await setState(conversationId, 'open'); // back to the queue for routing (M2)
+  // Not 'open': the AI replies in 'open', which turned the handoff promise into
+  // a lie the moment the visitor said anything else.
+  await setState(conversationId, 'awaiting_agent');
   await db
     .update(schema.conversations)
     .set({ priority: 1 })

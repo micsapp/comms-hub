@@ -23,6 +23,8 @@
   .pill.ai_active { background:#1d3a2e; color:#7fd6a8; }
   .pill.open { background:#3a2f16; color:#e8c66a; }
   .pill.agent_active { background:#1c3050; color:#8ab6f0; }
+  /* Escalated and unclaimed — the one an agent should look at first. */
+  .pill.awaiting_agent { background:#4a2318; color:#f0a58a; }
   .pill.resolved { background:#252a33; color:#7d8595; }
   .item .prev { color:var(--dim); font-size:12px; margin-top:3px; overflow:hidden;
                 text-overflow:ellipsis; white-space:nowrap; }
@@ -33,6 +35,8 @@
   .msg.agent { background:#2b6cb0; align-self:flex-end; }
   .msg.system { background:#3a2f16; align-self:center; font-size:12px; color:#e8d9a8; }
   .msg.private { background:#3d3320; align-self:flex-end; border:1px dashed #7a6534; }
+  .msg a { color:inherit; text-decoration:underline; text-underline-offset:2px; word-break:break-all; }
+  .msg.ai a, .msg.contact a { color:#8ab6f0; }
   .who { font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin-bottom:2px; }
   form { display:flex; gap:8px; padding:12px; border-top:1px solid var(--line); }
   input,textarea { background:#0c0e12; border:1px solid var(--line); color:var(--text);
@@ -49,6 +53,20 @@
   .side dt { color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.06em; margin-top:12px; }
   .side dd { margin:2px 0 0; word-break:break-all; }
   .empty { color:var(--dim); padding:24px; text-align:center; }
+  /* Copilot occupies the bottom of the context column and scrolls on its own,
+     so a long answer never pushes the conversation facts out of view. */
+  .copilot { display:flex; flex-direction:column; gap:8px; padding:12px 14px; border-top:1px solid var(--line);
+             margin-top:auto; min-height:0; }
+  .cp-actions { display:flex; gap:6px; }
+  #cp-form { padding:0; border:0; }
+  #cp-q { width:100%; font-size:13px; padding:7px 10px; }
+  .cp-out { font-size:12.5px; overflow-y:auto; max-height:38vh; display:flex; flex-direction:column; gap:8px; }
+  .cp-hint, .cp-tools { color:var(--dim); font-size:11px; }
+  .cp-answer { background:#141922; border:1px solid var(--line); border-radius:8px; padding:9px 11px;
+               white-space:pre-wrap; word-wrap:break-word; }
+  .cp-answer a { color:#8ab6f0; }
+  .cp-err { color:#e8a0a0; }
+  .cp-busy { color:var(--dim); }
   .cursor::after { content:'▍'; animation:blink 1s steps(2) infinite; }
   @keyframes blink { 50% { opacity:0; } }
 </style>
@@ -82,6 +100,21 @@
             font-size:11px;text-transform:none;letter-spacing:0"></span>
     </div>
     <div class="side"><dl id="ctx"><dd class="empty">—</dd></dl></div>
+
+    <!-- Copilot. Everything here is for the agent's eyes: nothing it produces
+         reaches the visitor until the agent puts it in the reply box and sends
+         it, which is why the draft lands in an editable field and not the
+         thread. -->
+    <div class="hd" style="border-top:1px solid var(--line)">Copilot</div>
+    <div class="copilot">
+      <div class="cp-actions">
+        <button class="ghost" id="cp-draft">Suggest reply</button>
+      </div>
+      <form id="cp-form">
+        <input id="cp-q" placeholder="Ask about the site…" autocomplete="off" />
+      </form>
+      <div id="cp-out" class="cp-out"><span class="cp-hint">Searches FGOA and drafts replies. Nothing is sent until you send it.</span></div>
+    </div>
   </div>
 
 <script src="/socket.io/socket.io.js"></script>
