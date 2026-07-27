@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { canAccessOrg } from '../auth/authorization.js';
+import { canAccessOrg, selectCredentialActor, type CredentialActor } from '../auth/authorization.js';
 import { loadUser, requireRole, requireWrite } from '../auth/middleware.js';
 import { consume } from '../auth/ratelimit.js';
 import {
@@ -37,9 +37,7 @@ const StateEnum = z.enum(['open', 'ai_active', 'agent_active', 'awaiting_agent',
  * workspace reads and posts through the same endpoints the widget uses), so
  * they resolve into one type rather than duplicating every route.
  */
-type Actor =
-  | { kind: 'staff'; user: SessionUser }
-  | { kind: 'visitor'; visitor: Visitor };
+type Actor = CredentialActor<Visitor, SessionUser>;
 
 /** Per-IP bounds on the anonymous surface. Staff sessions are exempt. */
 const LIMITS = {
@@ -59,11 +57,11 @@ export async function apiRoutes(app: FastifyInstance) {
   };
 
   const actorFor = async (req: FastifyRequest): Promise<Actor | null> => {
-    await loadUser(req);
-    if (req.user) return { kind: 'staff', user: req.user };
-
     const visitor = await resolveVisitorToken(visitorTokenFrom(req));
-    return visitor ? { kind: 'visitor', visitor } : null;
+    if (visitor) return selectCredentialActor<Visitor, SessionUser>(visitor, null);
+
+    await loadUser(req);
+    return selectCredentialActor<Visitor, SessionUser>(null, req.user);
   };
 
   /** Hide other tenants' identifiers instead of confirming that they exist. */
@@ -127,8 +125,10 @@ export async function apiRoutes(app: FastifyInstance) {
     const existing = await resolveVisitorToken(visitorTokenFrom(req));
 
     await loadUser(req);
-    if (req.user && !staffCanAccessOrg(req, reply, body.orgId)) return reply;
-    if (!req.user) {
+    // A widget request may carry an ambient staff cookie from an admin testing
+    // the public page. Its explicit visitor token defines the actor.
+    if (req.user && !existing && !staffCanAccessOrg(req, reply, body.orgId)) return reply;
+    if (!req.user || existing) {
       const gate = consume('conversations', req.ip, LIMITS.create.limit, LIMITS.create.windowMs);
       if (!gate.ok) {
         return reply.code(429).send({ error: 'rate_limited', retryAfterSeconds: gate.retryAfterSeconds });
