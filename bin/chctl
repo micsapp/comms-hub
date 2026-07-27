@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+# chctl — Comms Hub control CLI.
+#
+# Thin, scriptable wrapper over /api/admin. Everything the admin panel can do,
+# plus a `tui` menu that just calls back into this same script — so there is one
+# implementation of each operation, not two.
+#
+# Config (env, or ~/.config/comms-hub/chctl.conf as KEY=value lines):
+#   CH_URL   base url            default http://127.0.0.1:3210
+#   CH_ORG   default org id      default org_micstec
+#   CH_USER  basic-auth user     optional (only if a proxy adds basic auth)
+#   CH_PASS  basic-auth password optional
+#   CH_TOKEN session token       optional; normally set by `chctl login`
+#
+# The app itself now requires a staff session for every admin/agent route, so
+# start with:  chctl login you@example.com
+# The token is stored in ~/.config/comms-hub/token (mode 600) and sent as a
+# bearer token. `chctl logout` revokes it server-side.
+
+set -uo pipefail
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/comms-hub/chctl.conf"
+[ -f "$CONF" ] && . "$CONF"
+
+CH_URL="${CH_URL:-http://127.0.0.1:3210}"
+CH_ORG="${CH_ORG:-org_micstec}"
+CH_USER="${CH_USER:-}"
+CH_PASS="${CH_PASS:-}"
+
+TOKEN_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/comms-hub/token"
+if [ -z "${CH_TOKEN:-}" ] && [ -f "$TOKEN_FILE" ]; then
+  CH_TOKEN="$(cat "$TOKEN_FILE")"
+fi
+CH_TOKEN="${CH_TOKEN:-}"
+
+BOLD=$'\033[1m'; DIM=$'\033[2m'; RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RST=$'\033[0m'
+[ -t 1 ] || { BOLD=""; DIM=""; RED=""; GRN=""; YEL=""; RST=""; }
+
+die() { printf '%s%s%s\n' "$RED" "$*" "$RST" >&2; exit 1; }
+info() { printf '%s%s%s\n' "$GRN" "$*" "$RST"; }
+
+command -v curl >/dev/null || die "curl is required"
+command -v python3 >/dev/null || die "python3 is required"
+
+# --- http ---------------------------------------------------------------
+
+# req METHOD PATH [JSON_BODY] -> body on stdout; exits non-zero on HTTP >= 400
+req() {
+  local method="$1" path="$2" body="${3:-}"
+  local args=(-sS -X "$method" -w '\n%{http_code}' --max-time 30)
+  [ -n "$CH_USER" ] && args+=(-u "$CH_USER:$CH_PASS")
+  [ -n "$CH_TOKEN" ] && args+=(-H "Authorization: Bearer $CH_TOKEN")
+  [ -n "$body" ] && args+=(-H 'content-type: application/json' -d "$body")
+
+  local out code
+  out="$(curl "${args[@]}" "$CH_URL$path")" || die "cannot reach $CH_URL"
+  code="${out##*$'\n'}"
+  out="${out%$'\n'*}"
+
+  if [ "$code" = "401" ]; then
+    printf '%snot signed in%s — run: chctl login <email>\n' "$RED" "$RST" >&2
+    return 1
+  fi
+  if [ "$code" = "403" ]; then
+    printf '%sforbidden%s %s\n' "$RED" "$RST" "$(explain "$out")" >&2
+    return 1
+  fi
+  if [ "$code" -ge 400 ]; then
+    printf '%sHTTP %s%s %s\n' "$RED" "$code" "$RST" "$(explain "$out")" >&2
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+# Make the API's structured errors readable.
+explain() {
+  python3 - "$1" <<'PY' 2>/dev/null || printf '%s' "$1"
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print(sys.argv[1]); raise SystemExit
+if d.get("error") == "in_use" and d.get("references"):
+    print("still referenced by " + ", ".join(f"{v} {k}" for k, v in d["references"].items()))
+else:
+    print(d.get("message") or d.get("error") or sys.argv[1])
+PY
+}
+
+# json_body key=value... -> JSON object. Values are strings unless they look
+# like a bool/number/JSON, so `--params '{"a":1}'` and `--enabled true` work.
+json_body() {
+  python3 - "$@" <<'PY'
+import json, sys
+out = {}
+for pair in sys.argv[1:]:
+    k, _, v = pair.partition("=")
+    if v in ("true", "false"):
+        out[k] = v == "true"
+    elif v == "null":
+        out[k] = None
+    elif v.startswith(("{", "[")):
+        out[k] = v          # JSON columns are sent as TEXT on purpose
+    else:
+        out[k] = v
+print(json.dumps(out))
+PY
+}
+
+# table FIELD:HEADER... reads JSON array on stdin.
+# NOTE: the script goes through -c, not a heredoc. `python3 - <<EOF` would make
+# the heredoc itself stdin, leaving json.load(sys.stdin) with nothing to read.
+TABLE_PY='
+import json, sys
+try:
+    rows = json.load(sys.stdin)
+except Exception:
+    print("(no data)"); raise SystemExit
+if not isinstance(rows, list): rows = [rows]
+if not rows:
+    print("(none)"); raise SystemExit
+cols = [c.split(":") for c in sys.argv[1:]]
+cols = [(c[0], c[1] if len(c) > 1 else c[0]) for c in cols]
+
+def cell(r, k):
+    v = r.get(k)
+    if v is None: return "-"
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if k in ("createdAt", "lastActivityAt", "lastLoginAt", "passwordSetAt") and isinstance(v, int):
+        import datetime
+        return datetime.datetime.fromtimestamp(v/1000).strftime("%Y-%m-%d %H:%M")
+    s = str(v)
+    return s if len(s) <= 46 else s[:45] + "…"
+
+data = [[cell(r, k) for k, _ in cols] for r in rows]
+heads = [h for _, h in cols]
+w = [max(len(heads[i]), *(len(d[i]) for d in data)) for i in range(len(heads))]
+print("  ".join(h.upper().ljust(w[i]) for i, h in enumerate(heads)))
+print("  ".join("-" * w[i] for i in range(len(heads))))
+for d in data:
+    print("  ".join(d[i].ljust(w[i]) for i in range(len(d))))
+print("")
+print(str(len(rows)) + " row(s)")
+'
+
+table() {
+  python3 -c "$TABLE_PY" "$@"
+}
+
+pretty() { python3 -m json.tool 2>/dev/null || cat; }
+
+# Parse --key value pairs into KV array; unknown keys are passed through so the
+# API stays the source of truth on what is valid.
+parse_flags() {
+  KV=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --*) KV+=("${1#--}=${2:-}"); shift 2 ;;
+      *) die "unexpected argument: $1" ;;
+    esac
+  done
+}
+
+need() { [ -n "${1:-}" ] || die "$2"; }
+
+# --- commands -----------------------------------------------------------
+
+cmd_login() {
+  local email="${1:-}"
+  need "$email" "usage: chctl login <email>"
+  local pw
+  # -s keeps it off the screen and out of shell history.
+  printf 'password for %s: ' "$email" >&2
+  stty -echo 2>/dev/null; read -r pw; stty echo 2>/dev/null; printf '\n' >&2
+
+  local body out code
+  body="$(json_body "email=$email" "password=$pw")"
+  out="$(curl -sS -X POST -w '\n%{http_code}' --max-time 30 \
+        -H 'content-type: application/json' -d "$body" "$CH_URL/api/auth/login")" \
+    || die "cannot reach $CH_URL"
+  code="${out##*$'\n'}"; out="${out%$'\n'*}"
+
+  if [ "$code" != "200" ]; then
+    die "login failed: $(explain "$out")"
+  fi
+
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"], end="")' > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE"
+  printf '%s' "$out" | python3 -c 'import json,sys
+u = json.load(sys.stdin)["user"]
+print("signed in as %s <%s> (%s)" % (u["name"], u["email"], u["role"]))'
+  printf '%stoken stored in %s%s\n' "$DIM" "$TOKEN_FILE" "$RST"
+}
+
+cmd_logout() {
+  [ -n "$CH_TOKEN" ] && req POST /api/auth/logout >/dev/null 2>&1
+  rm -f "$TOKEN_FILE"
+  info "signed out"
+}
+
+cmd_whoami() {
+  req GET /api/auth/me | pretty
+}
+
+cmd_health() {
+  printf '%sendpoint%s %s\n' "$DIM" "$RST" "$CH_URL"
+  req GET /api/health | pretty
+}
+
+cmd_stats() {
+  req GET "/api/admin/stats?orgId=$CH_ORG" | pretty
+}
+
+cmd_users() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) req GET "/api/admin/users?orgId=$CH_ORG" | table id name email role hasPassword:password isActive:active lastLoginAt:last_login ;;
+    add)
+      parse_flags "$@"
+      local body; body="$(json_body "orgId=$CH_ORG" "${KV[@]}")"
+      req POST /api/admin/users "$body" | pretty && info "user created"
+      ;;
+    update)
+      local id="${1:-}"; need "$id" "usage: chctl users update <id> --name X --role agent"; shift
+      parse_flags "$@"
+      req PATCH "/api/admin/users/$id" "$(json_body "${KV[@]}")" | pretty && info "user updated"
+      ;;
+    delete|rm)
+      local id="${1:-}"; need "$id" "usage: chctl users delete <id> [--force]"; shift
+      local q=""
+      [ "${1:-}" = "--force" ] && q="?reassign=unassign"
+      req DELETE "/api/admin/users/$id$q" | pretty && info "user deleted"
+      ;;
+    set-password|passwd)
+      local id="${1:-}"; need "$id" "usage: chctl users set-password <id>"
+      local pw pw2
+      printf 'new password: ' >&2
+      stty -echo 2>/dev/null; read -r pw; stty echo 2>/dev/null; printf '\n' >&2
+      printf 'again: ' >&2
+      stty -echo 2>/dev/null; read -r pw2; stty echo 2>/dev/null; printf '\n' >&2
+      [ "$pw" = "$pw2" ] || die "passwords do not match"
+      req POST "/api/admin/users/$id/password" "$(json_body "password=$pw")" | pretty \
+        && info "password set — all their sessions were revoked"
+      ;;
+    revoke-sessions)
+      local id="${1:-}"; need "$id" "usage: chctl users revoke-sessions <id>"
+      req POST "/api/admin/users/$id/revoke-sessions" '{}' | pretty
+      ;;
+    *) die "unknown: users $sub" ;;
+  esac
+}
+
+cmd_assistants() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) req GET "/api/admin/assistants?orgId=$CH_ORG" | table id name provider model enabled ;;
+    show)
+      local id="${1:-}"; need "$id" "usage: chctl assistants show <id>"
+      req GET "/api/admin/assistants?orgId=$CH_ORG" \
+        | python3 -c "import json,sys;[print(json.dumps(a,indent=2)) for a in json.load(sys.stdin) if a['id']=='$id']"
+      ;;
+    add)
+      parse_flags "$@"
+      req POST /api/admin/assistants "$(json_body "orgId=$CH_ORG" "${KV[@]}")" | pretty && info "assistant created"
+      ;;
+    update)
+      local id="${1:-}"; need "$id" "usage: chctl assistants update <id> --model gemma4"; shift
+      parse_flags "$@"
+      req PATCH "/api/admin/assistants/$id" "$(json_body "${KV[@]}")" | pretty && info "assistant updated"
+      ;;
+    delete|rm)
+      local id="${1:-}"; need "$id" "usage: chctl assistants delete <id>"
+      req DELETE "/api/admin/assistants/$id" | pretty && info "assistant deleted"
+      ;;
+    *) die "unknown: assistants $sub" ;;
+  esac
+}
+
+cmd_inboxes() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) req GET "/api/admin/inboxes?orgId=$CH_ORG" | table id name assistantId:assistant createdAt:created ;;
+    add)
+      parse_flags "$@"
+      req POST /api/admin/inboxes "$(json_body "orgId=$CH_ORG" "${KV[@]}")" | pretty && info "inbox created"
+      ;;
+    update)
+      local id="${1:-}"; need "$id" "usage: chctl inboxes update <id> --name X"; shift
+      parse_flags "$@"
+      req PATCH "/api/admin/inboxes/$id" "$(json_body "${KV[@]}")" | pretty && info "inbox updated"
+      ;;
+    delete|rm)
+      local id="${1:-}"; need "$id" "usage: chctl inboxes delete <id>"
+      req DELETE "/api/admin/inboxes/$id" | pretty && info "inbox deleted"
+      ;;
+    *) die "unknown: inboxes $sub" ;;
+  esac
+}
+
+cmd_orgs() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list) req GET /api/admin/orgs | table id name createdAt:created ;;
+    add)
+      parse_flags "$@"
+      req POST /api/admin/orgs "$(json_body "${KV[@]}")" | pretty && info "org created"
+      ;;
+    update)
+      local id="${1:-}"; need "$id" "usage: chctl orgs update <id> --name X"; shift
+      parse_flags "$@"
+      req PATCH "/api/admin/orgs/$id" "$(json_body "${KV[@]}")" | pretty && info "org updated"
+      ;;
+    delete|rm)
+      local id="${1:-}"; need "$id" "usage: chctl orgs delete <id>"
+      req DELETE "/api/admin/orgs/$id" | pretty && info "org deleted"
+      ;;
+    *) die "unknown: orgs $sub" ;;
+  esac
+}
+
+cmd_convs() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    list)
+      local limit="${1:-30}"
+      req GET "/api/admin/conversations?orgId=$CH_ORG&limit=$limit" \
+        | table id state assigneeId:assignee lastActivityAt:activity
+      ;;
+    show)
+      local id="${1:-}"; need "$id" "usage: chctl convs show <id>"
+      req GET "/api/conversations/$id" | pretty
+      ;;
+    assign)
+      local id="${1:-}" user="${2:-}"
+      need "$id" "usage: chctl convs assign <conv-id> <user-id|none>"
+      local uid="\"$user\""; [ "$user" = "none" ] && uid=null
+      req POST "/api/agent/conversations/$id/assign" "{\"userId\":$uid}" | pretty && info "assignment updated"
+      ;;
+    state)
+      local id="${1:-}" st="${2:-}"
+      need "$id" "usage: chctl convs state <conv-id> <open|ai_active|agent_active|snoozed|resolved>"
+      need "$st" "missing state"
+      req POST "/api/agent/conversations/$id/state" "{\"state\":\"$st\"}" | pretty && info "state set to $st"
+      ;;
+    delete|rm)
+      local id="${1:-}"; need "$id" "usage: chctl convs delete <id>"
+      req DELETE "/api/admin/conversations/$id" | pretty && info "conversation deleted"
+      ;;
+    *) die "unknown: convs $sub" ;;
+  esac
+}
+
+# --- tui ----------------------------------------------------------------
+# Deliberately a menu over the same commands above — no separate code path.
+
+# Every read here treats EOF as "leave", not "retry". Without that a closed
+# stdin (Ctrl-D, or piping input that runs out) spins the menu loop forever.
+tui_pause() { printf '\n%s[enter to continue]%s ' "$DIM" "$RST"; read -r _ || exit 0; }
+tui_ask() { local p="$1" v; printf '%s: ' "$p" >&2; read -r v || exit 0; printf '%s' "$v"; }
+
+tui_menu() {
+  while true; do
+    clear
+    printf '%sComms Hub — chctl%s   %s%s  org=%s%s\n\n' "$BOLD" "$RST" "$DIM" "$CH_URL" "$CH_ORG" "$RST"
+    cat <<'MENU'
+  1) Overview / stats        6) Inboxes
+  2) Health                  7) Orgs
+  3) Users                   8) Conversations
+  4) Assistants              9) Switch org
+  5) Reload                  q) Quit
+MENU
+    printf '\n> '
+    read -r c || exit 0
+    case "$c" in
+      1) clear; cmd_stats; tui_pause ;;
+      2) clear; cmd_health; tui_pause ;;
+      3) tui_crud users ;;
+      4) tui_crud assistants ;;
+      5) continue ;;
+      6) tui_crud inboxes ;;
+      7) tui_crud orgs ;;
+      8) tui_convs ;;
+      9) CH_ORG="$(tui_ask 'org id')" ;;
+      q|Q) clear; exit 0 ;;
+    esac
+  done
+}
+
+tui_crud() {
+  local what="$1"
+  while true; do
+    clear
+    printf '%s%s%s\n\n' "$BOLD" "$what" "$RST"
+    "cmd_$what" list
+    if [ "$what" = "users" ]; then
+      printf '\n  a) add   e) edit   p) password   d) delete   b) back\n> '
+    else
+      printf '\n  a) add   e) edit   d) delete   b) back\n> '
+    fi
+    read -r c || return
+    case "$c" in
+      a) tui_add "$what"; tui_pause ;;
+      e) tui_edit "$what"; tui_pause ;;
+      p) [ "$what" = "users" ] && cmd_users set-password "$(tui_ask 'user id')"; tui_pause ;;
+      d)
+        local id; id="$(tui_ask 'id to delete')"
+        [ -z "$id" ] && continue
+        printf 'really delete %s? [y/N] ' "$id"; read -r yn || return
+        if [ "$yn" = "y" ]; then
+          if [ "$what" = "users" ]; then "cmd_$what" delete "$id" --force; else "cmd_$what" delete "$id"; fi
+        fi
+        tui_pause ;;
+      b|B) return ;;
+    esac
+  done
+}
+
+tui_add() {
+  case "$1" in
+    users)
+      local n e r
+      n="$(tui_ask name)"; e="$(tui_ask email)"; r="$(tui_ask 'role [agent]')"
+      cmd_users add --name "$n" --email "$e" --role "${r:-agent}"
+      ;;
+    assistants)
+      local n m p
+      n="$(tui_ask name)"; m="$(tui_ask 'model [gemma4]')"; p="$(tui_ask 'system prompt')"
+      cmd_assistants add --name "$n" --model "${m:-gemma4}" --systemPrompt "$p" \
+        --params '{"temperature":0.3,"maxTokens":160,"think":false}'
+      ;;
+    inboxes)
+      local n a
+      n="$(tui_ask name)"; a="$(tui_ask 'assistant id (blank for none)')"
+      if [ -n "$a" ]; then cmd_inboxes add --name "$n" --assistantId "$a"; else cmd_inboxes add --name "$n"; fi
+      ;;
+    orgs)
+      local n; n="$(tui_ask name)"
+      cmd_orgs add --name "$n"
+      ;;
+  esac
+}
+
+tui_edit() {
+  local what="$1" id field value
+  id="$(tui_ask 'id to edit')"; [ -z "$id" ] && return
+  field="$(tui_ask 'field (e.g. name, role, model, enabled)')"; [ -z "$field" ] && return
+  value="$(tui_ask 'new value')"
+  "cmd_$what" update "$id" "--$field" "$value"
+}
+
+tui_convs() {
+  while true; do
+    clear
+    printf '%sconversations%s\n\n' "$BOLD" "$RST"
+    cmd_convs list 20
+    printf '\n  s) show   a) assign   t) set state   d) delete   b) back\n> '
+    read -r c || return
+    local id
+    case "$c" in
+      s) id="$(tui_ask 'conversation id')"; clear; cmd_convs show "$id" | head -60; tui_pause ;;
+      a) id="$(tui_ask 'conversation id')"; cmd_convs assign "$id" "$(tui_ask 'user id (or none)')"; tui_pause ;;
+      t) id="$(tui_ask 'conversation id')"; cmd_convs state "$id" "$(tui_ask 'state')"; tui_pause ;;
+      d)
+        id="$(tui_ask 'conversation id')"
+        printf 'really delete %s and all its messages? [y/N] ' "$id"; read -r yn || return
+        [ "$yn" = "y" ] && cmd_convs delete "$id"
+        tui_pause ;;
+      b|B) return ;;
+    esac
+  done
+}
+
+# --- usage --------------------------------------------------------------
+
+usage() {
+  cat <<EOF
+${BOLD}chctl${RST} — Comms Hub control CLI
+
+  chctl login <email>                        sign in; stores a token
+  chctl logout                               revoke it server-side
+  chctl whoami
+  chctl health
+  chctl stats
+  chctl tui                                  interactive menu
+
+  chctl users list
+  chctl users add    --name "Ann" --email ann@x.com [--role agent]
+  chctl users update <id> --role supervisor [--isOnline true]
+  chctl users delete <id> [--force]          --force unassigns their conversations
+  chctl users set-password <id>              prompts twice; revokes their sessions
+  chctl users revoke-sessions <id>           sign them out everywhere
+
+  chctl assistants list | show <id>
+  chctl assistants add    --name "Support" --model gemma4 [--provider ollama]
+                          [--systemPrompt "..."] [--params '{"maxTokens":160}']
+  chctl assistants update <id> --model llama3.2 [--enabled false]
+  chctl assistants delete <id>
+
+  chctl inboxes list
+  chctl inboxes add    --name "Sales" [--id inbox_sales] [--assistantId <id>]
+  chctl inboxes update <id> --assistantId <id>
+  chctl inboxes delete <id>
+
+  chctl orgs list | add --name "Acme" [--id org_acme] | update <id> --name X | delete <id>
+
+  chctl convs list [limit]
+  chctl convs show   <id>
+  chctl convs assign <id> <user-id|none>
+  chctl convs state  <id> <open|ai_active|agent_active|snoozed|resolved>
+  chctl convs delete <id>                    hard delete, cascades
+
+Env: CH_URL (${CH_URL})  CH_ORG (${CH_ORG})  CH_TOKEN  CH_USER/CH_PASS for proxy basic auth
+Config file: ${CONF}
+EOF
+}
+
+# --- dispatch -----------------------------------------------------------
+
+case "${1:-}" in
+  login) shift; cmd_login "$@" ;;
+  logout) shift; cmd_logout "$@" ;;
+  whoami) shift; cmd_whoami "$@" ;;
+  health) shift; cmd_health "$@" ;;
+  stats) shift; cmd_stats "$@" ;;
+  users) shift; cmd_users "$@" ;;
+  assistants|assistant) shift; cmd_assistants "$@" ;;
+  inboxes|inbox) shift; cmd_inboxes "$@" ;;
+  orgs|org) shift; cmd_orgs "$@" ;;
+  convs|conversations) shift; cmd_convs "$@" ;;
+  tui) tui_menu ;;
+  ""|-h|--help|help) usage ;;
+  *) die "unknown command: $1  (try: chctl --help)" ;;
+esac

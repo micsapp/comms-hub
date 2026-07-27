@@ -1,0 +1,228 @@
+/* Minimal agent workspace. Proves the handoff contract; the real three-pane,
+   keyboard-first workspace is M0/M2 work in Next.js. */
+
+const ORG_ID = 'org_micstec';
+
+const el = {
+  queue: document.getElementById('queue'),
+  count: document.getElementById('count'),
+  thread: document.getElementById('thread'),
+  title: document.getElementById('title'),
+  form: document.getElementById('form'),
+  input: document.getElementById('input'),
+  private: document.getElementById('private'),
+  ctx: document.getElementById('ctx'),
+};
+
+let me = null;          // the signed-in staff user
+let agentId = null;
+let current = null;      // full conversation object
+let streaming = null;
+
+// The AI's text arrives twice: as a token stream, then as the durable
+// message.created. `rendered` catches any id we've already drawn; `streamedBubble`
+// holds the finished stream so its event can claim it instead of duplicating it.
+const rendered = new Set();
+let streamedBubble = null;
+
+const socket = io('/agent');
+socket.on('connect', () => socket.emit('join', { orgId: ORG_ID }));
+
+socket.on('event', (e) => {
+  // Anything that changes the queue shape refreshes the list.
+  if (e.type !== 'message.delta') refreshQueue();
+
+  if (!current || e.conversationId !== current.id) return;
+
+  if (e.type === 'message.delta') {
+    const { phase, text } = e.payload;
+    if (phase === 'start') streaming = addMessage({ authorType: 'ai', body: '' }, true);
+    else if (phase === 'delta' && streaming) streaming.body.textContent += text;
+    else if (phase === 'end' && streaming) {
+      streaming.el.classList.remove('cursor');
+      // Escalated turns stream nothing — don't leave an empty bubble behind.
+      if (!streaming.body.textContent) streaming.el.remove();
+      else streamedBubble = streaming;
+      streaming = null;
+    }
+    scroll();
+    return;
+  }
+  if (e.type === 'message.created') {
+    const m = e.payload.message;
+    if (m.id && rendered.has(m.id)) return;
+    if (m.authorType === 'ai' && streamedBubble) {
+      streamedBubble.body.textContent = m.body;
+      streamedBubble = null;
+      if (m.id) rendered.add(m.id);
+      return;
+    }
+    addMessage(m);
+    scroll();
+  }
+  if (e.type === 'conversation.state_changed' || e.type === 'conversation.assigned') {
+    open(current.id);
+  }
+});
+
+/** Any 401 means the session died; get out of the way and re-authenticate. */
+async function get(url) {
+  const res = await fetch(url);
+  if (res.status === 401) {
+    location.href = `/login?next=${encodeURIComponent(location.pathname)}`;
+    throw new Error('unauthenticated');
+  }
+  return res;
+}
+
+async function boot() {
+  const meRes = await get('/api/auth/me');
+  me = (await meRes.json()).user;
+  // Replies are attributed to whoever is actually signed in — not to
+  // "the first user in the org", which is what this used to do.
+  agentId = me.id;
+  renderIdentity();
+  await refreshQueue();
+}
+
+function renderIdentity() {
+  const bar = document.getElementById('identity');
+  if (!bar || !me) return;
+  bar.innerHTML = '';
+  const who = document.createElement('span');
+  who.textContent = `${me.name} · ${me.role}`;
+  const out = document.createElement('button');
+  out.className = 'ghost';
+  out.textContent = 'Sign out';
+  out.onclick = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    location.href = '/login';
+  };
+  bar.append(who, out);
+}
+
+async function refreshQueue() {
+  const convs = await (await get(`/api/agent/conversations?orgId=${ORG_ID}`)).json();
+  el.count.textContent = convs.length;
+  el.queue.innerHTML = '';
+
+  if (!convs.length) {
+    el.queue.innerHTML = '<div class="empty">No conversations yet.<br />Open widget.html and say hello.</div>';
+    return;
+  }
+
+  for (const c of convs) {
+    const div = document.createElement('div');
+    div.className = 'item' + (current?.id === c.id ? ' sel' : '');
+    const when = new Date(c.lastActivityAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    div.innerHTML = `
+      <div class="top">
+        <span class="pill ${c.state}">${c.state.replace('_', ' ')}</span>
+        <span style="color:var(--dim);font-size:11px;margin-left:auto">${when}</span>
+      </div>
+      <div class="prev"></div>`;
+    div.querySelector('.prev').textContent = c.lastMessage ?? '(no messages)';
+    div.onclick = () => open(c.id);
+    el.queue.appendChild(div);
+  }
+}
+
+async function open(id) {
+  if (current && current.id !== id) socket.emit('leave', { conversationId: current.id });
+  const conv = await (await fetch(`/api/conversations/${id}`)).json();
+  current = conv;
+  socket.emit('join', { orgId: ORG_ID, conversationId: id });
+
+  el.title.textContent = `${conv.state.replace('_', ' ')} · ${conv.channel} · ${conv.id.slice(0, 8)}`;
+  el.thread.innerHTML = '';
+  rendered.clear();
+  streaming = null;
+  streamedBubble = null;
+  conv.messages.forEach((m) => addMessage(m));
+  scroll();
+  renderContext(conv);
+  refreshQueue();
+}
+
+function addMessage(m, isStream = false) {
+  if (m.id) rendered.add(m.id);
+  const wrap = document.createElement('div');
+  wrap.className = `msg ${m.authorType}` + (m.isPrivate ? ' private' : '');
+  if (isStream) wrap.classList.add('cursor');
+  if (m.authorType !== 'system') {
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.textContent = m.isPrivate ? 'internal note' : m.authorType;
+    wrap.appendChild(who);
+  }
+  const body = document.createElement('span');
+  body.textContent = m.body;
+  wrap.appendChild(body);
+  el.thread.appendChild(wrap);
+  return { el: wrap, body };
+}
+
+function scroll() { el.thread.scrollTop = el.thread.scrollHeight; }
+
+function renderContext(conv) {
+  const rows = {
+    State: conv.state,
+    Channel: conv.channel,
+    Assignee: conv.assigneeId ? 'you' : 'unassigned',
+    Contact: conv.contactId.slice(0, 12),
+    Started: new Date(conv.createdAt).toLocaleString(),
+    'First response': conv.firstResponseAt
+      ? `${Math.round((conv.firstResponseAt - conv.createdAt) / 1000)}s`
+      : '—',
+    Messages: conv.messages.length,
+  };
+  el.ctx.innerHTML = Object.entries(rows)
+    .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
+    .join('');
+}
+
+el.form.onsubmit = async (e) => {
+  e.preventDefault();
+  const text = el.input.value.trim();
+  if (!text || !current) return;
+  el.input.value = '';
+  await fetch(`/api/conversations/${current.id}/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      body: text,
+      authorType: 'agent',
+      authorId: agentId,
+      isPrivate: el.private.checked,
+    }),
+  });
+};
+
+document.getElementById('takeover').onclick = async () => {
+  if (!current) return;
+  await fetch(`/api/agent/conversations/${current.id}/assign`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId: agentId }),
+  });
+};
+
+document.getElementById('release').onclick = async () => {
+  if (!current) return;
+  await fetch(`/api/agent/conversations/${current.id}/assign`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId: null }),
+  });
+};
+
+document.getElementById('resolve').onclick = async () => {
+  if (!current) return;
+  await fetch(`/api/agent/conversations/${current.id}/state`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ state: 'resolved' }),
+  });
+};
+
+boot();

@@ -1,0 +1,36 @@
+[Unit]
+Description=Comms Hub — conversational support platform ({{DOMAIN}})
+Documentation=https://{{DOMAIN}}/example
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{USER}}
+Group={{USER}}
+WorkingDirectory={{APP_DIR}}
+
+# Loopback only: the app must never be reachable except through nginx.
+Environment=HOST={{BIND}}
+Environment=PORT={{PORT}}
+Environment=NODE_ENV=production
+Environment=DB_PATH={{APP_DIR}}/data/comms-hub.db
+Environment=OLLAMA_BASE_URL={{OLLAMA_BASE_URL}}
+
+ExecStart={{NODE}} {{APP_DIR}}/node_modules/tsx/dist/cli.mjs src/index.ts
+
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier={{SERVICE}}
+
+# Modest hardening. NoNewPrivileges and PrivateTmp are free; the app only ever
+# writes to its own data/ directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths={{APP_DIR}}/data
+
+[Install]
+WantedBy=multi-user.target

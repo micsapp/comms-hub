@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Comms Hub — Sign in</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b35; --text:#e6e8ec; --dim:#8b93a3;
+          --accent:#3d68a8; --bad:#e08a8a; --ok:#7fd6a8; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; padding:20px;
+         font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--text); }
+  .card { width:min(370px,100%); background:var(--panel); border:1px solid var(--line);
+          border-radius:12px; padding:26px 26px 22px; }
+  h1 { font-size:17px; margin:0 0 3px; }
+  .sub { color:var(--dim); font-size:12.5px; margin:0 0 20px; }
+  label { display:block; font-size:11px; text-transform:uppercase; letter-spacing:.06em;
+          color:var(--dim); margin:0 0 5px; }
+  input { width:100%; background:#0c0e12; border:1px solid var(--line); color:var(--text);
+          border-radius:8px; padding:10px 12px; font:inherit; margin-bottom:14px; }
+  input:focus { outline:none; border-color:var(--accent); }
+  button { width:100%; background:var(--accent); color:#fff; border:0; border-radius:8px;
+           padding:11px; font:inherit; font-weight:600; cursor:pointer; }
+  button:hover:not(:disabled) { filter:brightness(1.12); }
+  button:disabled { opacity:.6; cursor:default; }
+  .msg { min-height:18px; font-size:12.5px; margin-top:12px; text-align:center; color:var(--bad); }
+  .msg.ok { color:var(--ok); }
+  .foot { margin-top:18px; padding-top:14px; border-top:1px solid var(--line);
+          font-size:11.5px; color:var(--dim); text-align:center; }
+  .foot code { font-family:ui-monospace,Menlo,monospace; }
+</style>
+</head>
+<body>
+  <form class="card" id="form">
+    <h1>Comms Hub</h1>
+    <p class="sub">Sign in to the agent workspace and admin panel.</p>
+
+    <label for="email">Email</label>
+    <input id="email" name="email" type="email" autocomplete="username" required autofocus />
+
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required />
+
+    <button type="submit" id="submit">Sign in</button>
+    <div class="msg" id="msg"></div>
+
+    <div class="foot">No password yet? An admin sets one, or run<br /><code>chctl users set-password &lt;id&gt;</code></div>
+  </form>
+
+<script>
+const form = document.getElementById('form');
+const msg = document.getElementById('msg');
+const submit = document.getElementById('submit');
+
+/** Where to land after login; same-origin paths only. */
+function nextUrl() {
+  const raw = new URLSearchParams(location.search).get('next') || '/agent.html';
+  // An open redirect here would be a phishing gift — only accept a bare path.
+  return /^\/[^/\\]/.test(raw) ? raw : '/agent.html';
+}
+
+form.onsubmit = async (e) => {
+  e.preventDefault();
+  msg.className = 'msg';
+  msg.textContent = '';
+  submit.disabled = true;
+  submit.textContent = 'Signing in…';
+
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: document.getElementById('email').value.trim(),
+        password: document.getElementById('password').value,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+
+    if (res.ok) {
+      msg.className = 'msg ok';
+      msg.textContent = `Welcome, ${data.user?.name ?? ''}`;
+      location.href = nextUrl();
+      return;
+    }
+    if (res.status === 429) {
+      msg.textContent = `Too many attempts — try again in ${data.retryAfterSeconds}s`;
+    } else {
+      msg.textContent = 'Invalid email or password';
+    }
+  } catch {
+    msg.textContent = 'Cannot reach the server';
+  }
+
+  submit.disabled = false;
+  submit.textContent = 'Sign in';
+};
+
+// Already signed in? Skip the form.
+fetch('/api/auth/me').then((r) => { if (r.ok) location.href = nextUrl(); }).catch(() => {});
+</script>
+</body>
+</html>

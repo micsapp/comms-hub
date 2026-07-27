@@ -1,0 +1,62 @@
+# {{DOMAIN}} -> comms-hub ({{BIND}}:{{PORT}})
+#
+# Rendered by deploy.sh — edit deploy/nginx.conf.template, not this file, or the
+# next deploy will overwrite your changes. Placeholders: {{DOMAIN}} {{PORT}}
+# {{BIND}} {{SERVICE}}.
+#
+# The app binds loopback only (see the systemd unit); nginx is its sole entry
+# point. Staff authentication is the app's job — session cookies, roles and a
+# login page at /login — so there is deliberately no basic auth here. The
+# visitor surface (/widget.html, /api/conversations/...) is public by design.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{DOMAIN}};
+
+    # Kept ahead of everything so an ACME renewal cannot be shadowed by a later
+    # location or a redirect.
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        default_type "text/plain";
+        allow all;
+    }
+
+    # public/ has no index.html; send the bare hostname somewhere useful.
+    location = / {
+        return 302 /example;
+    }
+
+    # Socket.IO: the streaming path. Needs the upgrade dance and buffering off,
+    # or token deltas arrive in clumps instead of token by token.
+    location /socket.io/ {
+        proxy_pass http://{{BIND}}:{{PORT}};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        # A conversation can idle for a long time between messages.
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
+    location / {
+        proxy_pass http://{{BIND}}:{{PORT}};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # The app reads this to decide whether the session cookie gets `Secure`.
+        # Getting it wrong means either no cookie over TLS, or a cookie that
+        # leaks over plain HTTP.
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # AI turns stream; don't sit on the response.
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        client_max_body_size 12m;
+    }
+}

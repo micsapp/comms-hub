@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Comms Hub — Guided example</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b35; --text:#e6e8ec; --dim:#8b93a3;
+          --accent:#3d68a8; --ok:#7fd6a8; --warn:#e8c66a; --bad:#e08a8a; }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; overflow:hidden;
+         font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--text); }
+
+  header { display:flex; align-items:center; gap:14px; padding:12px 18px;
+           border-bottom:1px solid var(--line); background:var(--panel); flex:0 0 auto; }
+  header h1 { font-size:15px; margin:0; font-weight:600; }
+  header .sub { color:var(--dim); font-size:12px; }
+  .status { margin-left:auto; display:flex; align-items:center; gap:14px; font-size:12px; color:var(--dim); }
+  .dot { width:8px; height:8px; border-radius:50%; background:#555; display:inline-block; margin-right:6px; }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); }
+
+  main { flex:1; display:grid; grid-template-columns:330px 1fr; min-height:0; }
+
+  /* ---- story panel ---- */
+  .story { border-right:1px solid var(--line); overflow-y:auto; padding:16px; background:var(--panel); }
+  .story h2 { font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:var(--dim);
+              margin:0 0 10px; font-weight:600; }
+  .story p.lede { color:var(--dim); font-size:13px; margin:0 0 18px; }
+  ol.steps { list-style:none; margin:0; padding:0; counter-reset:step; }
+  ol.steps li { counter-increment:step; position:relative; padding:0 0 16px 34px; }
+  ol.steps li::before { content:counter(step); position:absolute; left:0; top:1px;
+                        width:22px; height:22px; border-radius:50%; background:#20252f;
+                        border:1px solid var(--line); color:var(--dim);
+                        font-size:11px; display:grid; place-items:center; }
+  ol.steps li.done::before { content:'✓'; background:#1d3a2e; border-color:#2c5a45; color:var(--ok); }
+  ol.steps li.active::before { border-color:var(--accent); color:var(--text); }
+  ol.steps li h3 { font-size:13px; margin:0 0 3px; font-weight:600; }
+  ol.steps li p { margin:0; font-size:12.5px; color:var(--dim); }
+  ol.steps li .say { display:block; margin-top:6px; padding:6px 9px; border-radius:7px;
+                     background:#0c0e12; border:1px solid var(--line); font-size:12px;
+                     color:#cfd4dd; cursor:pointer; text-align:left; width:100%; font-family:inherit; }
+  ol.steps li .say:hover { border-color:var(--accent); color:#fff; }
+  ol.steps li .say::before { content:'▸ send  '; color:var(--dim); }
+  .note { margin-top:18px; padding:10px 12px; border-radius:8px; background:#3a2f16;
+          color:#e8d9a8; font-size:12px; }
+  .note b { color:#fff2cc; }
+  .reset { margin-top:14px; width:100%; background:transparent; border:1px solid var(--line);
+           color:var(--dim); border-radius:8px; padding:8px; font:inherit; font-size:12px; cursor:pointer; }
+  .reset:hover { color:var(--text); }
+
+  /* ---- panes ---- */
+  .panes { display:grid; grid-template-columns:minmax(340px,460px) 1fr; min-height:0; }
+  .pane { display:flex; flex-direction:column; min-width:0; border-right:1px solid var(--line); }
+  .pane:last-child { border-right:0; }
+  .pane .cap { padding:8px 14px; border-bottom:1px solid var(--line); font-size:11px;
+               text-transform:uppercase; letter-spacing:.07em; color:var(--dim);
+               display:flex; align-items:center; gap:8px; background:#12151b; }
+  .pane .cap .who { color:var(--text); font-weight:600; letter-spacing:0; text-transform:none; font-size:12px; }
+  .pane .cap a { margin-left:auto; color:var(--dim); font-size:11px; text-decoration:none; }
+  .pane .cap a:hover { color:var(--text); text-decoration:underline; }
+  .pane iframe { flex:1; width:100%; border:0; background:var(--bg); }
+
+  @media (max-width:1100px) {
+    main { grid-template-columns:1fr; }
+    .story { border-right:0; border-bottom:1px solid var(--line); }
+    .panes { grid-template-columns:1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Comms Hub</h1>
+  <span class="sub">guided example — AI answers, human takes over</span>
+  <div class="status">
+    <span><span class="dot" id="dot-api"></span><span id="s-api">checking API…</span></span>
+    <span><span class="dot" id="dot-ai"></span><span id="s-ai">checking provider…</span></span>
+  </div>
+</header>
+
+<main>
+  <section class="story">
+    <h2>The use case</h2>
+    <p class="lede">
+      A customer asks a question. The AI handles it. When the customer wants a person — or the model
+      fails — the conversation escalates and a human agent picks up the <em>same</em> thread, full
+      history intact. Watch both sides at once.
+    </p>
+
+    <ol class="steps" id="steps">
+      <li data-step="0">
+        <h3>Customer asks a question</h3>
+        <p>Goes to the AI. The reply streams in token by token over the websocket.</p>
+        <button class="say" data-send="Hi — do you ship to Canada, and how long does it take?">
+          Hi — do you ship to Canada…
+        </button>
+      </li>
+      <li data-step="1">
+        <h3>A follow-up, still with the AI</h3>
+        <p>The assistant sees the conversation history, not just the latest line.</p>
+        <button class="say" data-send="What about returns if it arrives damaged?">
+          What about returns…
+        </button>
+      </li>
+      <li data-step="2">
+        <h3>Customer asks for a human</h3>
+        <p>The trigger phrase escalates the conversation. It appears in the agent queue on the right.</p>
+        <button class="say" data-send="I would like to talk to a human please">
+          I would like to talk to a human please
+        </button>
+      </li>
+      <li data-step="3">
+        <h3>Agent takes over</h3>
+        <p>
+          In the agent pane: click the conversation in the queue, then <b>Take over from AI</b>.
+          The AI goes silent from that moment — that's the handoff contract.
+        </p>
+      </li>
+      <li data-step="4">
+        <h3>Agent replies as a person</h3>
+        <p>
+          Type a reply in the agent pane and send. It lands in the customer's widget instantly.
+          Tick <b>internal note</b> first to leave a note the customer never sees.
+        </p>
+      </li>
+      <li data-step="5">
+        <h3>Resolve</h3>
+        <p>Hit <b>Resolve</b>. The customer can still reopen or start a new conversation.</p>
+      </li>
+    </ol>
+
+    <div class="note" id="note-offline" hidden>
+      <b>No AI provider reachable.</b> Steps 1–2 will escalate straight to the human queue instead of
+      answering. That's the intended failure mode, and steps 3–6 still work. Point the app at a model with
+      <code>OLLAMA_BASE_URL</code> / <code>AI_MODEL</code>.
+    </div>
+
+    <button class="reset" id="reset">Start over with a fresh customer</button>
+  </section>
+
+  <section class="panes">
+    <div class="pane">
+      <div class="cap"><span class="who">End user</span> widget.html
+        <a href="/widget.html" target="_blank">open ↗</a></div>
+      <iframe id="widget" src="/widget.html" title="End-user chat widget"></iframe>
+    </div>
+    <div class="pane">
+      <div class="cap"><span class="who">Support agent</span> agent.html
+        <a href="/agent.html" target="_blank">open ↗</a></div>
+      <iframe id="agent" src="/agent.html" title="Agent workspace"></iframe>
+    </div>
+  </section>
+</main>
+
+<script>
+/* The demo drives the real widget through its own UI — same code path a visitor
+   hits — rather than calling the API behind its back. Same-origin, so we can
+   reach into the iframe document directly. */
+
+const widget = document.getElementById('widget');
+
+function widgetDoc() {
+  try { return widget.contentDocument; } catch { return null; }
+}
+
+function sendAsCustomer(text) {
+  const doc = widgetDoc();
+  if (!doc) return false;
+  const input = doc.getElementById('input');
+  const form = doc.getElementById('form');
+  if (!input || !form) return false;
+  input.value = text;
+  form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+  return true;
+}
+
+// --- step tracking ------------------------------------------------------
+const steps = [...document.querySelectorAll('#steps li')];
+
+function markProgress(upTo) {
+  steps.forEach((li, i) => {
+    li.classList.toggle('done', i < upTo);
+    li.classList.toggle('active', i === upTo);
+  });
+}
+
+let cursor = 0;
+markProgress(0);
+
+document.querySelectorAll('.say').forEach((btn) => {
+  btn.onclick = () => {
+    if (!sendAsCustomer(btn.dataset.send)) return;
+    const i = steps.indexOf(btn.closest('li'));
+    cursor = Math.max(cursor, i + 1);
+    markProgress(cursor);
+  };
+});
+
+document.getElementById('reset').onclick = () => {
+  // Drop this device's identity so the next run starts as a brand-new visitor.
+  const doc = widgetDoc();
+  try {
+    doc.defaultView.localStorage.removeItem('ch_contact_id');
+    doc.defaultView.localStorage.removeItem('ch_conversation_id');
+  } catch {}
+  widget.src = '/widget.html';
+  document.getElementById('agent').src = '/agent.html';
+  cursor = 0;
+  markProgress(0);
+};
+
+// --- live status --------------------------------------------------------
+async function refreshStatus() {
+  const apiDot = document.getElementById('dot-api');
+  const apiTxt = document.getElementById('s-api');
+  const aiDot = document.getElementById('dot-ai');
+  const aiTxt = document.getElementById('s-ai');
+
+  try {
+    const health = await (await fetch('/api/health')).json();
+    apiDot.className = 'dot ok';
+    apiTxt.textContent = 'API up';
+
+    const provider = health.providers?.[0];
+    const healthy = !!provider?.healthy;
+    aiDot.className = 'dot ' + (healthy ? 'ok' : 'bad');
+    aiTxt.textContent = provider
+      ? `${provider.id} ${healthy ? 'ready' : 'unreachable'}`
+      : 'no provider';
+    document.getElementById('note-offline').hidden = healthy;
+  } catch {
+    apiDot.className = 'dot bad';
+    apiTxt.textContent = 'API unreachable';
+    aiDot.className = 'dot';
+    aiTxt.textContent = '—';
+  }
+}
+
+refreshStatus();
+setInterval(refreshStatus, 10000);
+</script>
+</body>
+</html>
