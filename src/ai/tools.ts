@@ -25,6 +25,7 @@ export const FGOA_TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search keywords. Chinese works as-is.' },
+        author: { type: 'string', description: 'Restrict to posts written by this username, e.g. mic.' },
         limit: { type: 'integer', description: 'Maximum results, 1-10. Default 5.' },
       },
       required: ['query'],
@@ -34,6 +35,12 @@ export const FGOA_TOOLS: ToolDefinition[] = [
     name: 'list_sections',
     description:
       'List every forum section on the site, in site order. Use when asked what the site covers, what sections or boards exist, or where a topic belongs. Takes no arguments.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'site_stats',
+    description:
+      'Facts about the site as a whole: how many posts, how many sections, when it started, the most prolific authors. Use for questions about the site rather than about a post. Takes no arguments.',
     parameters: { type: 'object', properties: {}, required: [] },
   },
   {
@@ -97,6 +104,12 @@ export async function runTool(name: string, args: Record<string, unknown>): Prom
       url = new URL(base);
       url.searchParams.set('q', query);
       url.searchParams.set('limit', String(clamp(args.limit, 1, 10, 5)));
+      const author = String(args.author ?? '').trim();
+      if (author !== '') url.searchParams.set('author', author.slice(0, 60));
+      break;
+    }
+    case 'site_stats': {
+      url = new URL(base.toString().replace(/\/search$/, '/stats'));
       break;
     }
     case 'list_sections': {

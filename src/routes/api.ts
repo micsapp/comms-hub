@@ -15,6 +15,7 @@ import { db, schema } from '../db/client.js';
 import { runAssistantTurn } from '../ai/orchestrator.js';
 import { runCopilot } from '../ai/copilot.js';
 import { listProviders } from '../ai/registry.js';
+import { retrievalHealth } from '../ai/retrieval.js';
 import {
   appendMessage,
   assign,
@@ -362,6 +363,9 @@ export async function apiRoutes(app: FastifyInstance) {
     const providers = await Promise.all(
       listProviders().map(async (p) => ({ id: p.id, healthy: await p.healthy() })),
     );
-    return { ok: true, providers };
+    // Reported separately from `ok`: an assistant with no grounding still
+    // serves, it just serves badly, and that distinction is the thing worth
+    // seeing at a glance.
+    return { ok: true, providers, retrieval: await retrievalHealth() };
   });
 }

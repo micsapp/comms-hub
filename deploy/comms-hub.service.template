@@ -17,6 +17,15 @@ Environment=NODE_ENV=production
 Environment=DB_PATH={{APP_DIR}}/data/comms-hub.db
 Environment=OLLAMA_BASE_URL={{OLLAMA_BASE_URL}}
 
+# Secrets and per-install overrides that must not live in a world-readable
+# unit: FGOA_AI_KEY, ESCALATION_PHRASES and friends. Leading "-" so a fresh
+# install without the file still starts.
+#
+# This line exists here rather than being added to the rendered unit by hand
+# because this file IS the rendered unit's source: a hand edit survives until
+# the next ./deploy.sh and then vanishes, taking retrieval with it silently.
+EnvironmentFile=-/etc/comms-hub-fgoa.env
+
 ExecStart={{NODE}} {{APP_DIR}}/node_modules/tsx/dist/cli.mjs src/index.ts
 
 Restart=always

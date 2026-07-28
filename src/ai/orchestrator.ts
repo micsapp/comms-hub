@@ -48,8 +48,13 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
   // Retrieval is opt-in per assistant, so an assistant without a `retrieval`
   // key follows exactly the path it did before this existed.
   const retrievalConfig = parseRetrievalConfig(retrieval);
+  // The node id the previous answer pointed at, so "read it and tell me" has
+  // something to be about.
+  const lastAi = [...history].reverse().find((m) => m.authorType === 'ai');
+  const carryNid = lastAi ? Number(/\/node\/(\d+)/.exec(lastAi.body)?.[1]) || undefined : undefined;
+
   const grounding = retrievalConfig && lastUser
-    ? await retrieve(retrievalConfig, lastUser.body)
+    ? await retrieve(retrievalConfig, lastUser.body, carryNid)
     : null;
 
   // Appended to the system prompt rather than pushed as a late message: every
