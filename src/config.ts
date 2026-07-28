@@ -17,17 +17,19 @@ export const config = {
   },
 
   /**
-   * FGOA content retrieval.
+   * Content retrieval defaults.
    *
-   * The assistant's only route into the FGOA site: one authenticated read
-   * endpoint, never a shell and never that site's database. An empty key
-   * disables retrieval rather than sending unauthenticated requests.
+   * Per-site details — base URL, language, wording — live on the assistant that
+   * uses them, so a second site is a database row rather than a release. Only
+   * the timeout and a legacy fallback are process-wide.
    */
-  fgoa: {
-    searchUrl: env.FGOA_SEARCH_URL ?? 'https://fgoa.micsapp.com/fgoa-ai/v1/search',
-    apiKey: env.FGOA_AI_KEY ?? '',
-    /** A visitor is waiting on this before the first token streams. */
-    timeoutMs: Number(env.FGOA_TIMEOUT_MS ?? 4000),
+  content: {
+    timeoutMs: Number(env.CONTENT_TIMEOUT_MS ?? env.FGOA_TIMEOUT_MS ?? 4000),
+    /**
+     * Lets an assistant row still carrying the pre-seam `{provider:'fgoa'}`
+     * shape resolve. Migrate the row and this can go.
+     */
+    legacyFgoaBaseUrl: (env.FGOA_SEARCH_URL ?? '').replace(/\/search$/, ''),
   },
 
   /**

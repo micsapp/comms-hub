@@ -314,6 +314,17 @@ deploy/               # systemd + nginx templates rendered by deploy.sh
 Implement `ChatProvider` (`src/ai/provider.ts`), then `registerProvider()` in `registry.ts`.
 Nothing else changes — the orchestrator never learns which provider it's talking to.
 
+## Adding a site
+
+Assistants answer from a site's own content. Which site is configuration, not
+code: implement the five-endpoint HTTP contract in
+[docs/CONTENT-SOURCE.md](docs/CONTENT-SOURCE.md), put the shared secret in the
+service environment, and set `retrieval` on the assistant row. Nothing in `src/`
+names a particular installation, and no release is involved in adding one.
+
+`/api/health` reports every configured site under `content`, so a missing key
+shows up as a status rather than as quietly worse answers.
+
 ## Not done yet
 
 Read this before exposing it anywhere.

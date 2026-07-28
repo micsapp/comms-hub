@@ -61,11 +61,24 @@ await db.insert(schema.assistants)
     // `retrieval` is read by the orchestrator, not by the provider — its
     // presence is what turns grounding on for this assistant and leaves every
     // other assistant on the previous code path.
+    // `retrieval` names a site rather than selecting a branch in the platform:
+    // baseUrl, language and wording all live here, and the shared secret is
+    // named by environment variable rather than stored, because params is
+    // ordinary database content that admin routes hand back.
     params: JSON.stringify({
       temperature: 0.3,
-      maxTokens: 400,
+      maxTokens: 4000,
       think: false,
-      retrieval: { provider: 'fgoa', limit: 5, minChars: 2 },
+      retrieval: {
+        source: 'http',
+        baseUrl: 'https://fgoa.micsapp.com/fgoa-ai/v1',
+        keyEnv: 'FGOA_AI_KEY',
+        label: 'FGOA',
+        language: 'zh-hans',
+        limit: 5,
+        minChars: 2,
+        detailChars: 1400,
+      },
     }),
     enabled: 1,
     createdAt: now,

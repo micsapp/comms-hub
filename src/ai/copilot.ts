@@ -1,7 +1,10 @@
 import { config } from '../config.js';
 import { getConversation, listMessages } from '../domain/conversations.js';
 import { getProvider } from './registry.js';
-import { FGOA_TOOLS, runTool } from './tools.js';
+import { runTool, toolsFor } from './tools.js';
+import { retrievalSourceFor } from './retrieval.js';
+import { resolveAssistant } from './orchestrator.js';
+import type { ContentSource } from './content/types.js';
 import type { ChatMessage, ToolCall } from './provider.js';
 
 /**
@@ -34,8 +37,8 @@ export interface CopilotResult {
   empty: boolean;
 }
 
-const SYSTEM_PROMPT = [
-  'You are a copilot for a human support agent handling a conversation on the FGOA website (fgoa.micsapp.com).',
+const systemPromptFor = (siteLabel: string): string => [
+  `You are a copilot for a human support agent handling a conversation for ${siteLabel}.`,
   'You are talking to the agent, not to the visitor.',
   'Use the search tools for anything about site content — never guess whether a post exists.',
   // Twice now this model has answered a lookup by telling a human to run the
@@ -45,7 +48,7 @@ const SYSTEM_PROMPT = [
   // Agents type in either language; the corpus is almost entirely Chinese, and
   // searching "photography" returned an unrelated post while 摄影 returns the
   // photography forum. Translate the search term, not the answer.
-  'The site content is in Simplified Chinese, so pass Chinese keywords to the tools even when the agent writes English — for "photography" call the tool with 摄影.',
+  "The site's content may not be in English. Pass keywords in the site's own language even when the agent writes English — for a Chinese site, search 摄影 rather than \"photography\".",
   'Only cite posts and links that appear in tool results, copied verbatim.',
   'Results marked (论坛版块) are forum sections — whole categories, better than a single post when the agent asks where something lives.',
   'If the tools find nothing relevant, say so plainly rather than offering the closest unrelated result.',
@@ -69,6 +72,14 @@ const SYSTEM_PROMPT = [
 export async function runCopilot(conversationId: string, question: string): Promise<CopilotResult> {
   const conv = await getConversation(conversationId);
   if (!conv) throw new Error('conversation not found');
+
+  // The copilot reads whatever site its conversation's assistant is configured
+  // for. Without an assistant, or without retrieval on it, there is nothing to
+  // look things up in and the copilot is a plain drafting aid.
+  const assistant = await resolveAssistant(conv.inboxId, conv.orgId);
+  const source = assistant
+    ? retrievalSourceFor((JSON.parse(assistant.params || '{}') as { retrieval?: unknown }).retrieval)
+    : null;
 
   // Internal notes are included: they are what the agent already knows, and the
   // copilot is on the agent's side of that line.
@@ -107,12 +118,12 @@ export async function runCopilot(conversationId: string, question: string): Prom
   // filled the context with irrelevant hits and displaced the recent_posts call
   // the model would have made on its own. So the seed is scoped to the case
   // that needs it.
-  const grounding = question.trim() === ''
-    ? await seedSearch(lastVisitorMessage(history), executed)
+  const grounding = source && question.trim() === ''
+    ? await seedSearch(source, lastVisitorMessage(history), executed)
     : '';
 
   const messages: ChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: systemPromptFor(source?.label ?? 'this site') },
     {
       role: 'user',
       content: [
@@ -124,7 +135,7 @@ export async function runCopilot(conversationId: string, question: string): Prom
   ];
 
   for (let round = 0; round <= MAX_ROUNDS; round++) {
-    const { text, calls, error } = await collect(provider, messages, round < MAX_ROUNDS);
+    const { text, calls, error } = await collect(provider, messages, source && round < MAX_ROUNDS ? source : null);
 
     if (error) {
       return { answer: `Copilot unavailable: ${error}`, toolCalls: executed, empty: true };
@@ -138,7 +149,8 @@ export async function runCopilot(conversationId: string, question: string): Prom
     messages.push({ role: 'assistant', content: text, toolCalls: calls });
 
     for (const call of calls.slice(0, MAX_CALLS - executed.length)) {
-      const result = await runTool(call.name, call.arguments);
+      if (!source) break;
+      const result = await runTool(source, call.name, call.arguments);
       executed.push({ name: result.name, arguments: result.arguments, ok: result.ok });
       messages.push({ role: 'tool', content: result.content });
       if (result.ok) lastResults = result.content;
@@ -185,19 +197,19 @@ function lastVisitorMessage(history: { authorType: string; body: string }[]): st
 /**
  * Runs the up-front search and formats it for the prompt.
  *
- * Failures are swallowed into an empty string: an unreachable FGOA should make
+ * Failures are swallowed into an empty string: an unreachable site should make
  * the copilot less useful, not broken.
  */
-async function seedSearch(query: string, executed: CopilotResult['toolCalls']): Promise<string> {
+async function seedSearch(source: ContentSource, query: string, executed: CopilotResult['toolCalls']): Promise<string> {
   if (query.trim() === '') return '';
 
   const args = { query, limit: 5 };
-  const result = await runTool('search_posts', args);
+  const result = await runTool(source, 'search_posts', args);
   executed.push({ name: result.name, arguments: args, ok: result.ok });
 
   if (!result.ok) return '';
 
-  return `FGOA search results for "${query}" (cite only these, verbatim):\n${result.content}`;
+  return `${source.label} search results for "${query}" (cite only these, verbatim):\n${result.content}`;
 }
 
 /**
@@ -210,7 +222,7 @@ async function seedSearch(query: string, executed: CopilotResult['toolCalls']): 
 async function collect(
   provider: ReturnType<typeof getProvider>,
   messages: ChatMessage[],
-  offerTools: boolean,
+  source: ContentSource | null,
 ): Promise<{ text: string; calls: ToolCall[]; error: string | null }> {
   let text = '';
   const calls: ToolCall[] = [];
@@ -226,7 +238,7 @@ async function collect(
       // overran 500 and the answer stopped mid-item.
       maxTokens: 800,
       temperature: 0.2,
-      ...(offerTools ? { tools: FGOA_TOOLS } : {}),
+      ...(source ? { tools: toolsFor(source) } : {}),
       signal: AbortSignal.timeout(config.copilot.timeoutMs),
     })) {
       if (chunk.type === 'delta') text += chunk.text;

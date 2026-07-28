@@ -5,7 +5,7 @@ import { config } from '../config.js';
 import { appendMessage, getConversation, listMessages, setState } from '../domain/conversations.js';
 import { publish } from '../domain/events.js';
 import { getProvider } from './registry.js';
-import { linkFooter, parseRetrievalConfig, retrieve } from './retrieval.js';
+import { linkFooter, retrieve, retrievalSourceFor } from './retrieval.js';
 import type { ChatMessage } from './provider.js';
 
 const { assistants, inboxes, aiTurns } = schema;
@@ -46,15 +46,16 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
   };
 
   // Retrieval is opt-in per assistant, so an assistant without a `retrieval`
-  // key follows exactly the path it did before this existed.
-  const retrievalConfig = parseRetrievalConfig(retrieval);
+  // key follows exactly the path it did before this existed. Which site it
+  // reaches is that assistant's configuration, not this file's business.
+  const source = retrievalSourceFor(retrieval);
   // The node id the previous answer pointed at, so "read it and tell me" has
   // something to be about.
   const lastAi = [...history].reverse().find((m) => m.authorType === 'ai');
-  const carryNid = lastAi ? Number(/\/node\/(\d+)/.exec(lastAi.body)?.[1]) || undefined : undefined;
+  const carryId = lastAi ? /\/node\/(\d+)/.exec(lastAi.body)?.[1] : undefined;
 
-  const grounding = retrievalConfig && lastUser
-    ? await retrieve(retrievalConfig, lastUser.body, carryNid)
+  const grounding = source && lastUser
+    ? await retrieve(source, lastUser.body, carryId)
     : null;
 
   // Appended to the system prompt rather than pushed as a late message: every
@@ -131,7 +132,7 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
   }
 
   // Guarantee something clickable when the turn was grounded.
-  const body = text.trim() + (grounding ? linkFooter(grounding.results, text) : '');
+  const body = text.trim() + (grounding ? linkFooter(grounding.source, grounding.results, text) : '');
 
   const message = await appendMessage({
     conversationId,
@@ -214,7 +215,7 @@ async function recordTurn(a: {
   });
 }
 
-async function resolveAssistant(inboxId: string, orgId: string) {
+export async function resolveAssistant(inboxId: string, orgId: string) {
   const [inbox] = await db.select().from(inboxes).where(eq(inboxes.id, inboxId));
   if (!inbox?.assistantId) return null;
   const [assistant] = await db
