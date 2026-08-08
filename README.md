@@ -18,6 +18,7 @@ take over when needed, everything runs on your own hardware with any AI provider
 - Internal notes (agent-only, never shown to the end user)
 - Append-only message log + replayable per-conversation event sequence
 - Every AI turn recorded (`ai_turns`: provider, model, tokens, latency, escalation reason)
+- Per-assistant document knowledge (Markdown, TXT, HTML, PDF, DOCX) with local Ollama embeddings
 
 ## Requirements
 
@@ -57,7 +58,9 @@ Port 3210 rather than 3000 because this box already runs Rocket.Chat on 3000. Ov
 ### Pointing at a model
 
 ```bash
-ollama serve && ollama pull gemma4        # local, free — 9.6GB, wants ~10GB VRAM
+# Start `ollama serve` in another terminal if Ollama is not already a service.
+ollama pull gemma4             # chat model
+ollama pull embeddinggemma     # document search model
 npm start
 ```
 
@@ -78,11 +81,38 @@ instead, which is the intended failure mode.
 |---|---|---|
 | `PORT` | `3210` | |
 | `DB_PATH` | `./data/comms-hub.db` | SQLite file |
-| `AI_PROVIDER` | `ollama` | only adapter in this slice |
+| `AI_PROVIDER` | `ollama` | process default for new installs |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | |
+| `OLLAMA2_BASE_URL` | `https://ollama2.micstec.com` | assistant provider `ollama2` |
+| `OLLAMA3_BASE_URL` | `https://ollama3.micstec.com` | assistant provider `ollama3` |
+| `OLLAMA4_BASE_URL` | `https://ollama4.micstec.com` | assistant provider `ollama4` |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek endpoint |
 | `AI_MODEL` | `gemma4` | seeds new assistants only — see below |
 | `AI_HISTORY_LIMIT` | `20` | messages sent to the model |
+| `OLLAMA_EMBED_MODEL` | `embeddinggemma` | document/query embedding model |
+| `KNOWLEDGE_MAX_FILE_BYTES` | `20971520` | upload limit (20 MiB) |
+| `KNOWLEDGE_MAX_EXTRACTED_CHARS` | `1000000` | parser expansion/text limit |
+| `KNOWLEDGE_MIN_SIMILARITY` | `0.25` | reject weak vector matches |
+| `KNOWLEDGE_SIMILARITY_WINDOW` | `0.15` | keep chunks close to the best match |
+| `ISSUE_UPLOAD_DIR` | `./data/issue-uploads` | retained visitor issue evidence |
+| `ISSUE_UPLOAD_MAX_FILE_BYTES` | `10485760` | 10 MiB per issue attachment |
+| `ISSUE_UPLOAD_MAX_FILES` | `5` | attachments per issue report |
 | `ESCALATION_PHRASES` | see `src/config.ts` | comma-separated |
+
+### Assistant knowledge
+
+Open **Admin → Knowledge** and upload a `.md`, `.markdown`, `.txt`, `.html`, `.htm`, `.pdf`, or
+`.docx` file. The initial assistant is optional: a document can remain staged with no assistant or
+be shared with multiple assistants later through **Manage**. The original upload stays in memory and
+is discarded after text extraction; normalized chunks, hashes, and embeddings are stored in SQLite.
+Documents are isolated by organization, and only explicitly assigned assistants can retrieve them.
+
+Uploads are limited to 20 MiB and one million extracted characters by default. PDFs must contain a
+text layer; run OCR on scanned PDFs before uploading. During indexing, Ollama's `/api/embed` endpoint
+is called with truncation disabled, so an oversized chunk fails visibly instead of being silently
+cut off. Changing `OLLAMA_EMBED_MODEL` makes existing vectors intentionally unavailable because
+vectors from different models cannot be compared; delete and re-upload documents to re-index them.
 
 ### Which model actually answers
 
@@ -105,6 +135,31 @@ provider request:
 | `temperature` | `0.3` | |
 | `maxTokens` | `160` | backstop only — see below |
 | `think` | `false` | reasoning models: think before answering |
+
+Visitor handoff actions are configured in the same JSON under `actions`. Each action has
+`enabled`, `label`, and `message` fields. Existing assistants without this section use both
+actions with the defaults **Talk to a human** and **Report issue**; either button can be hidden or
+renamed from the assistant editor.
+
+**Report issue** opens a structured visitor form for a title, details, and up to five attachments
+(10 MiB each). Submitting it creates a high-priority `awaiting_agent` conversation; agents can
+download the evidence from the conversation transcript. Files are kept under `ISSUE_UPLOAD_DIR`,
+outside the public static directory, and attachment downloads require access to that conversation.
+
+Assistant response language is configured under `language`: choose `mode: "switch"` to let
+visitors choose English or Simplified Chinese, or use `mode: "en"` / `mode: "zh"` to hardcode one
+language. `defaultLanguage` controls the initial choice when switching is enabled. The visitor's
+choice is stored on the conversation and the selected language is enforced in the AI prompt.
+
+Assistant providers can be selected independently: `ollama` (`https://ollama.micstec.com`),
+`ollama2`, `ollama3`, `ollama4`, `openai`, or `deepseek`. OpenAI and DeepSeek assistants accept an
+API key in the assistant editor; it is stored server-side and the admin API only reports whether a
+key is configured.
+
+The Assistants panel includes **Test**, which opens a private chat against that assistant without
+creating a customer conversation. Admin dialogs can be dragged, resized, or maximized. For an
+embeddable movable client window, open the widget with `?popup=1` (for example,
+`/widget.html?org=org_micstec&inbox=inbox_support&popup=1`).
 
 ### Response length
 
@@ -336,9 +391,9 @@ Read this before exposing it anywhere.
 - **No CSRF tokens.** Mitigated by `SameSite=Lax` plus JSON-only endpoints, not by a token.
 - **Socket.IO is not authenticated.** The gateway still accepts any connection and any `join`,
   so realtime is a way around the REST gate for anyone who knows a conversation id.
-- No RAG/knowledge base, no tool calling, no guardrails or PII redaction — all M1.
+- Knowledge-base RAG is a first local slice; no URL crawler, OCR, vector index, tool calling,
+  guardrails, or PII redaction yet.
 - No routing rules, SLA timers, or dispatcher board — M2.
 - No voice — M3.
 - UIs are throwaway vanilla JS demonstrating the API, not the real Preact widget / Next.js workspace.
 - Event `seq` is read-then-write, relying on SQLite's single writer. Needs a sequence on Postgres.
-- No automated test suite in the repo yet (the slice was verified end to end by hand).

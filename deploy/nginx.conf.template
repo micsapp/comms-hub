@@ -22,11 +22,6 @@ server {
         allow all;
     }
 
-    # public/ has no index.html; send the bare hostname somewhere useful.
-    location = / {
-        return 302 /example;
-    }
-
     # Socket.IO: the streaming path. Needs the upgrade dance and buffering off,
     # or token deltas arrive in clumps instead of token by token.
     location /socket.io/ {
@@ -57,6 +52,8 @@ server {
         # AI turns stream; don't sit on the response.
         proxy_buffering off;
         proxy_read_timeout 300s;
-        client_max_body_size 12m;
+        # The app accepts knowledge documents up to 20 MiB. Leave room for
+        # multipart framing while keeping nginx as the outer hard stop.
+        client_max_body_size 21m;
     }
 }

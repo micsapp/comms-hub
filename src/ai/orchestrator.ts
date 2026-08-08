@@ -5,8 +5,11 @@ import { config } from '../config.js';
 import { appendMessage, getConversation, listMessages, setState } from '../domain/conversations.js';
 import { publish } from '../domain/events.js';
 import { getProvider } from './registry.js';
-import { linkFooter, retrieve, retrievalSourceFor } from './retrieval.js';
+import { linkFooter, retrieve, retrievalSourceFor, shouldUseRecent } from './retrieval.js';
+import { knowledgeSourceFooter, retrieveKnowledge } from './knowledge/service.js';
 import type { ChatMessage } from './provider.js';
+import { assistantActionForMessage, assistantActionsFromParams } from './actions.js';
+import { assistantLanguageFromParams, languageForConversation, languageInstruction } from './language.js';
 
 const { assistants, inboxes, aiTurns } = schema;
 
@@ -28,7 +31,13 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
 
   // --- escalation triggers (M1: confidence, sentiment, turn count, tool failure)
   const lastUser = [...history].reverse().find((m) => m.authorType === 'contact');
-  if (lastUser && wantsHuman(lastUser.body)) {
+  const actions = assistantActionsFromParams(assistant.params);
+  const configuredAction = lastUser ? assistantActionForMessage(lastUser.body, actions) : null;
+  if (configuredAction === 'reportIssue') {
+    await escalate(conv.id, conv.orgId, assistant.id, 'user_reported_issue');
+    return;
+  }
+  if (configuredAction === 'talkToHuman' || (lastUser && wantsHuman(lastUser.body))) {
     await escalate(conv.id, conv.orgId, assistant.id, 'user_requested_human');
     return;
   }
@@ -38,11 +47,13 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
   // `params` carries both generation settings and orchestration settings. Pull
   // them apart here rather than spreading the whole object into the provider
   // call, or `retrieval` ends up in the Ollama request body.
-  const { retrieval, ...generation } = JSON.parse(assistant.params || '{}') as {
+  const { retrieval, actions: _actions, language: _language, ...generation } = JSON.parse(assistant.params || '{}') as {
     temperature?: number;
     maxTokens?: number;
     think?: boolean;
     retrieval?: unknown;
+    actions?: unknown;
+    language?: unknown;
   };
 
   // Retrieval is opt-in per assistant, so an assistant without a `retrieval`
@@ -54,17 +65,27 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
   const lastAi = [...history].reverse().find((m) => m.authorType === 'ai');
   const carryId = lastAi ? /\/node\/(\d+)/.exec(lastAi.body)?.[1] : undefined;
 
-  const grounding = source && lastUser
-    ? await retrieve(source, lastUser.body, carryId)
-    : null;
+  const [grounding, knowledge] = await Promise.all([
+    source && lastUser
+      ? retrieve(source, lastUser.body, carryId, shouldUseRecent(lastUser.body, lastAi?.body))
+      : Promise.resolve(null),
+    lastUser ? retrieveKnowledge(assistant.id, lastUser.body).catch(() => null) : Promise.resolve(null),
+  ]);
 
   // Appended to the system prompt rather than pushed as a late message: every
   // chat template renders the leading system turn, while a system message in
   // the middle of a conversation is template-dependent and silently dropped by
   // some of them.
-  const systemPrompt = grounding
-    ? `${assistant.systemPrompt}\n\n${grounding.block}`
-    : assistant.systemPrompt;
+  const groundingBlocks = [grounding?.block, knowledge?.block].filter(Boolean);
+  const language = languageForConversation(
+    assistantLanguageFromParams(assistant.params),
+    conv.language,
+  );
+  const systemPrompt = [
+    assistant.systemPrompt,
+    ...groundingBlocks,
+    languageInstruction(language),
+  ].filter(Boolean).join('\n\n');
 
   const messages: ChatMessage[] = [
     { role: 'system', content: systemPrompt },
@@ -93,6 +114,7 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
     for await (const chunk of provider.chat({
       messages,
       model: assistant.model,
+      apiKey: assistant.apiKey ?? undefined,
       ...generation,
     })) {
       if (chunk.type === 'delta') {
@@ -131,8 +153,10 @@ export async function runAssistantTurn(conversationId: string): Promise<void> {
     return;
   }
 
-  // Guarantee something clickable when the turn was grounded.
-  const body = text.trim() + (grounding ? linkFooter(grounding.source, grounding.results, text) : '');
+  // Guarantee durable source references when the turn was grounded.
+  const body = text.trim()
+    + (grounding ? linkFooter(grounding.source, grounding.results, text) : '')
+    + (knowledge ? knowledgeSourceFooter(knowledge.hits) : '');
 
   const message = await appendMessage({
     conversationId,

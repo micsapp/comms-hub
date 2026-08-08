@@ -19,6 +19,19 @@ import { hashPassword } from '../auth/passwords.js';
 import { requireRole, requireWrite } from '../auth/middleware.js';
 import { revokeAllForUser } from '../auth/sessions.js';
 import { getProvider, listProviders } from '../ai/registry.js';
+import { assistantLanguageFromParams, languageForConversation, languageInstruction } from '../ai/language.js';
+import { linkFooter, retrieve, retrievalSourceFor, shouldUseRecent } from '../ai/retrieval.js';
+import { retrieveKnowledge } from '../ai/knowledge/service.js';
+import type { ChatMessage } from '../ai/provider.js';
+import {
+  deleteKnowledgeDocument,
+  DuplicateKnowledgeDocumentError,
+  ingestKnowledgeDocument,
+  listKnowledgeDocuments,
+  setKnowledgeDocumentAssistants,
+} from '../ai/knowledge/service.js';
+import { KnowledgeDocumentError } from '../ai/knowledge/text.js';
+import { config } from '../config.js';
 
 const Role = z.enum(['admin', 'supervisor', 'agent', 'readonly']);
 
@@ -35,6 +48,12 @@ const jsonText = z.string().refine((s) => {
 const idParam = z.object({ id: z.string().min(1) });
 const orgQuery = z.object({ orgId: z.string().min(1) });
 
+/** Admin may see whether a provider secret exists, never the secret itself. */
+function safeAssistant(row: typeof schema.assistants.$inferSelect) {
+  const { apiKey, ...assistant } = row;
+  return { ...assistant, hasApiKey: !!apiKey };
+}
+
 export async function adminRoutes(app: FastifyInstance) {
   // One gate for the whole router — no route can forget to opt in.
   app.addHook('preHandler', requireRole('admin'));
@@ -42,7 +61,12 @@ export async function adminRoutes(app: FastifyInstance) {
 
   // --- AI providers ------------------------------------------------------
 
-  app.get('/api/admin/providers', async () => listProviders().map((provider) => ({ id: provider.id })));
+  app.get('/api/admin/providers', async () => listProviders().map((provider) => ({
+    id: provider.id,
+    label: provider.id === 'openai' || provider.id === 'deepseek'
+      ? provider.id === 'openai' ? 'OpenAI' : 'DeepSeek'
+      : `${provider.id} — ${config.ai.ollamaEndpoints[provider.id as keyof typeof config.ai.ollamaEndpoints] ?? 'Ollama'}`,
+  })));
 
   app.get('/api/admin/providers/:id/models', async (req, reply) => {
     const { id } = idParam.parse(req.params);
@@ -61,6 +85,172 @@ export async function adminRoutes(app: FastifyInstance) {
     }
   });
 
+  /**
+   * Admin-only assistant smoke test. It exercises the configured provider,
+   * prompt, language mode, site/document retrieval, and assigned knowledge
+   * without creating a customer conversation or writing a transcript.
+   */
+  app.post('/api/admin/assistants/:id/test', async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const body = z.object({
+      messages: z.array(z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().min(1).max(4000),
+      })).min(1).max(50),
+      language: z.enum(['en', 'zh']).optional(),
+    }).parse(req.body);
+
+    const [assistant] = await db
+      .select()
+      .from(schema.assistants)
+      .where(eq(schema.assistants.id, id))
+      .limit(1);
+    if (!assistant) return reply.code(404).send({ error: 'not_found' });
+
+    const params = JSON.parse(assistant.params || '{}') as {
+      temperature?: number;
+      maxTokens?: number;
+      think?: boolean;
+      retrieval?: unknown;
+      actions?: unknown;
+      language?: unknown;
+    };
+    const { retrieval, actions: _actions, language: _language, ...generation } = params;
+    const lastUser = [...body.messages].reverse().find((message) => message.role === 'user');
+    const lastAssistant = [...body.messages].reverse().find((message) => message.role === 'assistant');
+    const carryId = lastAssistant ? /\/node\/(\d+)/.exec(lastAssistant.content)?.[1] : undefined;
+    const source = retrievalSourceFor(retrieval);
+    const [grounding, knowledge] = await Promise.all([
+      source && lastUser
+        ? retrieve(source, lastUser.content, carryId, shouldUseRecent(lastUser.content, lastAssistant?.content))
+        : Promise.resolve(null),
+      lastUser ? retrieveKnowledge(assistant.id, lastUser.content).catch(() => null) : Promise.resolve(null),
+    ]);
+    const language = languageForConversation(assistantLanguageFromParams(assistant.params), body.language);
+    const systemPrompt = [assistant.systemPrompt, grounding?.block, knowledge?.block, languageInstruction(language)]
+      .filter(Boolean).join('\n\n');
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+      ...body.messages,
+    ];
+
+    let text = '';
+    let error: string | null = null;
+    try {
+      const provider = getProvider(assistant.provider);
+      for await (const chunk of provider.chat({
+        messages,
+        model: assistant.model,
+        apiKey: assistant.apiKey ?? undefined,
+        ...generation,
+      })) {
+        if (chunk.type === 'delta') text += chunk.text;
+        else if (chunk.type === 'error') error = chunk.message;
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+    if (error || !text.trim()) {
+      req.log.warn({ err: error, assistantId: id }, 'assistant test failed');
+      return reply.code(502).send({ error: 'assistant_test_failed', message: error ?? 'empty_response' });
+    }
+    const answer = text.trim();
+    return { text: answer + (grounding ? linkFooter(grounding.source, grounding.results, answer) : ''), language };
+  });
+
+  // --- assistant knowledge ---------------------------------------------
+
+  app.get('/api/admin/knowledge', async (req) => {
+    const q = z.object({
+      orgId: z.string().min(1),
+      assistantId: z.string().min(1).optional(),
+    }).parse(req.query);
+    return listKnowledgeDocuments(q.orgId, q.assistantId);
+  });
+
+  app.post('/api/admin/knowledge', async (req, reply) => {
+    const q = z.object({
+      orgId: z.string().min(1),
+      assistantId: z.string().min(1).optional(),
+      title: z.string().trim().max(240).optional(),
+    }).parse(req.query);
+
+    if (q.assistantId) {
+      const [assistant] = await db
+        .select({ id: schema.assistants.id })
+        .from(schema.assistants)
+        .where(and(eq(schema.assistants.id, q.assistantId), eq(schema.assistants.orgId, q.orgId)))
+        .limit(1);
+      if (!assistant) return reply.code(400).send({ error: 'unknown_assistant' });
+    }
+
+    try {
+      const upload = await req.file();
+      if (!upload) return reply.code(400).send({ error: 'file_required' });
+      const data = await upload.toBuffer();
+      if (data.length === 0) return reply.code(400).send({ error: 'empty_file' });
+      const document = await ingestKnowledgeDocument({
+        orgId: q.orgId,
+        assistantId: q.assistantId,
+        title: q.title,
+        filename: upload.filename,
+        mediaType: upload.mimetype,
+        data,
+      });
+      return reply.code(201).send(document);
+    } catch (error: any) {
+      if (error?.code === 'FST_REQ_FILE_TOO_LARGE') {
+        return reply.code(413).send({ error: 'file_too_large' });
+      }
+      if (error instanceof DuplicateKnowledgeDocumentError) {
+        return reply.code(409).send({ error: 'duplicate_document', message: error.message });
+      }
+      if (error instanceof KnowledgeDocumentError) {
+        const status = error.code === 'document_too_large' ? 413 : 400;
+        return reply.code(status).send({ error: error.code, message: error.message });
+      }
+      req.log.warn({ err: error, assistantId: q.assistantId }, 'knowledge document ingestion failed');
+      return reply.code(502).send({
+        error: 'knowledge_ingestion_failed',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  app.patch('/api/admin/knowledge/:id/assistants', async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const { assistantIds } = z.object({
+      assistantIds: z.array(z.string().min(1)).max(100),
+    }).parse(req.body);
+    const uniqueIds = [...new Set(assistantIds)];
+
+    const [document] = await db
+      .select({ orgId: schema.knowledgeDocuments.orgId })
+      .from(schema.knowledgeDocuments)
+      .where(eq(schema.knowledgeDocuments.id, id))
+      .limit(1);
+    if (!document) return reply.code(404).send({ error: 'not_found' });
+
+    if (uniqueIds.length > 0) {
+      const orgAssistants = await db
+        .select({ id: schema.assistants.id })
+        .from(schema.assistants)
+        .where(eq(schema.assistants.orgId, document.orgId));
+      const allowed = new Set(orgAssistants.map((assistant) => assistant.id));
+      if (uniqueIds.some((assistantId) => !allowed.has(assistantId))) {
+        return reply.code(400).send({ error: 'unknown_assistant' });
+      }
+    }
+
+    return { documentId: id, assistantIds: await setKnowledgeDocumentAssistants(id, uniqueIds) };
+  });
+
+  app.delete('/api/admin/knowledge/:id', async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    if (!(await deleteKnowledgeDocument(id))) return reply.code(404).send({ error: 'not_found' });
+    return { deleted: id };
+  });
+
   // --- overview ----------------------------------------------------------
 
   app.get('/api/admin/stats', async (req) => {
@@ -71,12 +261,13 @@ export async function adminRoutes(app: FastifyInstance) {
       return rows[0]?.n ?? 0;
     };
 
-    const [users, inboxes, assistants, contacts, convs] = await Promise.all([
+    const [users, inboxes, assistants, contacts, convs, documents] = await Promise.all([
       one(schema.users, eq(schema.users.orgId, orgId)),
       one(schema.inboxes, eq(schema.inboxes.orgId, orgId)),
       one(schema.assistants, eq(schema.assistants.orgId, orgId)),
       one(schema.contacts, eq(schema.contacts.orgId, orgId)),
       one(schema.conversations, eq(schema.conversations.orgId, orgId)),
+      one(schema.knowledgeDocuments, eq(schema.knowledgeDocuments.orgId, orgId)),
     ]);
 
     const byState = await db
@@ -97,7 +288,7 @@ export async function adminRoutes(app: FastifyInstance) {
 
     return {
       orgId,
-      counts: { users, inboxes, assistants, contacts, conversations: convs },
+      counts: { users, inboxes, assistants, contacts, conversations: convs, documents },
       conversationsByState: Object.fromEntries(byState.map((r) => [r.state, r.n])),
       ai: {
         turns: turns[0]?.n ?? 0,
@@ -142,6 +333,7 @@ export async function adminRoutes(app: FastifyInstance) {
       ['assistants', schema.assistants, eq(schema.assistants.orgId, id)],
       ['contacts', schema.contacts, eq(schema.contacts.orgId, id)],
       ['conversations', schema.conversations, eq(schema.conversations.orgId, id)],
+      ['knowledgeDocuments', schema.knowledgeDocuments, eq(schema.knowledgeDocuments.orgId, id)],
     ]);
     if (blockers) return reply.code(409).send({ error: 'in_use', references: blockers });
     const [row] = await db.delete(schema.orgs).where(eq(schema.orgs.id, id)).returning();
@@ -385,7 +577,8 @@ export async function adminRoutes(app: FastifyInstance) {
 
   app.get('/api/admin/assistants', async (req) => {
     const { orgId } = orgQuery.parse(req.query);
-    return db.select().from(schema.assistants).where(eq(schema.assistants.orgId, orgId));
+    const rows = await db.select().from(schema.assistants).where(eq(schema.assistants.orgId, orgId));
+    return rows.map(safeAssistant);
   });
 
   app.post('/api/admin/assistants', async (req, reply) => {
@@ -398,9 +591,16 @@ export async function adminRoutes(app: FastifyInstance) {
         model: z.string().min(1),
         systemPrompt: z.string().default(''),
         params: jsonText.default('{}'),
+        apiKey: z.string().trim().min(1).optional(),
         enabled: z.boolean().default(true),
       })
       .parse(req.body);
+
+    try {
+      getProvider(body.provider);
+    } catch {
+      return reply.code(400).send({ error: 'unknown_provider' });
+    }
 
     if (!(await exists(schema.orgs, eq(schema.orgs.id, body.orgId)))) {
       return reply.code(400).send({ error: 'unknown_org' });
@@ -414,11 +614,12 @@ export async function adminRoutes(app: FastifyInstance) {
       model: body.model,
       systemPrompt: body.systemPrompt,
       params: body.params,
+      apiKey: body.apiKey ?? null,
       enabled: body.enabled ? 1 : 0,
       createdAt: Date.now(),
     };
     await db.insert(schema.assistants).values(row);
-    return reply.code(201).send(row);
+    return reply.code(201).send(safeAssistant(row));
   });
 
   app.patch('/api/admin/assistants/:id', async (req, reply) => {
@@ -430,23 +631,41 @@ export async function adminRoutes(app: FastifyInstance) {
         model: z.string().min(1).optional(),
         systemPrompt: z.string().optional(),
         params: jsonText.optional(),
+        apiKey: z.string().trim().min(1).optional(),
+        clearApiKey: z.boolean().optional(),
         enabled: z.boolean().optional(),
       })
       .parse(req.body);
+    if (body.provider) {
+      try {
+        getProvider(body.provider);
+      } catch {
+        return reply.code(400).send({ error: 'unknown_provider' });
+      }
+    }
     if (!Object.keys(body).length) return reply.code(400).send({ error: 'no_fields' });
 
-    const patch: Record<string, unknown> = { ...body };
+    const { apiKey, clearApiKey, ...assistantFields } = body;
+    const patch: Record<string, unknown> = { ...assistantFields };
+    if (apiKey !== undefined) patch.apiKey = apiKey;
+    else if (clearApiKey) patch.apiKey = null;
     if (body.enabled !== undefined) patch.enabled = body.enabled ? 1 : 0;
+    if (!Object.keys(patch).length) return reply.code(400).send({ error: 'no_fields' });
 
     const [row] = await db.update(schema.assistants).set(patch).where(eq(schema.assistants.id, id)).returning();
     if (!row) return reply.code(404).send({ error: 'not_found' });
-    return row;
+    return safeAssistant(row);
   });
 
   app.delete('/api/admin/assistants/:id', async (req, reply) => {
     const { id } = idParam.parse(req.params);
     const inboxes = await countRows(schema.inboxes, eq(schema.inboxes.assistantId, id));
     if (inboxes > 0) return reply.code(409).send({ error: 'in_use', references: { inboxes } });
+    const documents = await countRows(
+      schema.knowledgeDocumentAssistants,
+      eq(schema.knowledgeDocumentAssistants.assistantId, id),
+    );
+    if (documents > 0) return reply.code(409).send({ error: 'in_use', references: { knowledgeDocuments: documents } });
     const [row] = await db.delete(schema.assistants).where(eq(schema.assistants.id, id)).returning();
     if (!row) return reply.code(404).send({ error: 'not_found' });
     return { deleted: row.id };

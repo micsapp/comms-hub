@@ -135,7 +135,12 @@ export async function runCopilot(conversationId: string, question: string): Prom
   ];
 
   for (let round = 0; round <= MAX_ROUNDS; round++) {
-    const { text, calls, error } = await collect(provider, messages, source && round < MAX_ROUNDS ? source : null);
+    const { text, calls, error } = await collect(
+      provider,
+      messages,
+      source && round < MAX_ROUNDS ? source : null,
+      assistant?.apiKey ?? undefined,
+    );
 
     if (error) {
       return { answer: `Copilot unavailable: ${error}`, toolCalls: executed, empty: true };
@@ -223,6 +228,7 @@ async function collect(
   provider: ReturnType<typeof getProvider>,
   messages: ChatMessage[],
   source: ContentSource | null,
+  apiKey?: string,
 ): Promise<{ text: string; calls: ToolCall[]; error: string | null }> {
   let text = '';
   const calls: ToolCall[] = [];
@@ -231,6 +237,7 @@ async function collect(
   try {
     for await (const chunk of provider.chat({
       messages,
+      apiKey,
       // Reasoning tokens count against the budget but never reach the agent;
       // the same trap the visitor assistant documents.
       think: false,

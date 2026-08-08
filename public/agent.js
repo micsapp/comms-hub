@@ -199,6 +199,28 @@ function renderRich(el, text) {
   if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
 }
 
+function appendAttachments(wrap, contentParts) {
+  try {
+    const parts = typeof contentParts === 'string' ? JSON.parse(contentParts) : contentParts;
+    const attachments = Array.isArray(parts?.attachments) ? parts.attachments : [];
+    if (!attachments.length) return;
+    const list = document.createElement('div');
+    list.className = 'attachments';
+    for (const attachment of attachments) {
+      if (typeof attachment?.url !== 'string' || typeof attachment?.name !== 'string') continue;
+      const link = document.createElement('a');
+      link.href = attachment.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = `📎 ${attachment.name}`;
+      list.appendChild(link);
+    }
+    if (list.childElementCount) wrap.appendChild(list);
+  } catch {
+    // Leave the transcript readable if an old content-parts value is malformed.
+  }
+}
+
 function addMessage(m, isStream = false) {
   if (m.id) rendered.add(m.id);
   const wrap = document.createElement('div');
@@ -213,6 +235,7 @@ function addMessage(m, isStream = false) {
   const body = document.createElement('span');
   renderRich(body, m.body);
   wrap.appendChild(body);
+  appendAttachments(wrap, m.contentParts);
   el.thread.appendChild(wrap);
   return { el: wrap, body };
 }

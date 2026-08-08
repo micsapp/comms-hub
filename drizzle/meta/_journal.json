@@ -22,6 +22,34 @@
       "when": 1785175788833,
       "tag": "0002_redundant_millenium_guard",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1785556345677,
+      "tag": "0003_noisy_taskmaster",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1785608043525,
+      "tag": "0004_rare_maverick",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1785634751308,
+      "tag": "0006_left_hellcat",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1785639447779,
+      "tag": "0006_good_daredevil",
+      "breakpoints": true
     }
   ]
 }

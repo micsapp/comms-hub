@@ -79,6 +79,7 @@ export async function createConversation(args: {
   inboxId: string;
   contactId?: string;
   channel?: string;
+  language?: 'en' | 'zh';
   subject?: string;
 }) {
   let contactId = args.contactId;
@@ -98,6 +99,7 @@ export async function createConversation(args: {
     inboxId: args.inboxId,
     contactId,
     channel: args.channel ?? 'web',
+    language: args.language ?? null,
     state: 'open',
     subject: args.subject ?? null,
     lastActivityAt: at,
@@ -112,6 +114,14 @@ export async function createConversation(args: {
   });
 
   return (await getConversation(id))!;
+}
+
+/** Persist a visitor's language choice without adding a visible transcript message. */
+export async function setLanguage(conversationId: string, language: 'en' | 'zh') {
+  await db
+    .update(conversations)
+    .set({ language })
+    .where(eq(conversations.id, conversationId));
 }
 
 export async function getConversation(id: string) {
@@ -212,6 +222,43 @@ export async function appendMessage(args: {
   });
 
   return message!;
+}
+
+export interface IssueAttachment {
+  id: string;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  url: string;
+}
+
+/**
+ * A structured visitor issue is a normal contact message plus a high-priority
+ * handoff. Keeping it in the existing transcript means agents see the title,
+ * details, and attachments without a second ticket queue to reconcile.
+ */
+export async function reportIssue(args: {
+  conversationId: string;
+  contactId: string;
+  title: string;
+  details: string;
+  attachments: IssueAttachment[];
+}) {
+  const body = [`Issue report: ${args.title}`, args.details].filter(Boolean).join('\n\n');
+  const message = await appendMessage({
+    conversationId: args.conversationId,
+    authorType: 'contact',
+    authorId: args.contactId,
+    body,
+    contentParts: args.attachments.length ? { attachments: args.attachments } : undefined,
+  });
+
+  await db
+    .update(conversations)
+    .set({ subject: args.title, priority: 1 })
+    .where(eq(conversations.id, args.conversationId));
+  await setState(args.conversationId, 'awaiting_agent');
+  return message;
 }
 
 export async function setState(

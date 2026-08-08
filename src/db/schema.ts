@@ -138,9 +138,65 @@ export const assistants = sqliteTable('assistants', {
   model: text('model').notNull(),
   systemPrompt: text('system_prompt').notNull().default(''),
   params: text('params').notNull().default('{}'), // json: temperature, maxTokens...
+  /** Provider secret; never returned by admin list/read routes. */
+  apiKey: text('api_key'),
   enabled: integer('enabled').notNull().default(1),
   createdAt: now(),
 });
+
+/** An admin-uploaded source owned by an organization. Assignments are separate. */
+export const knowledgeDocuments = sqliteTable(
+  'knowledge_documents',
+  {
+    id: id(),
+    orgId: text('org_id').notNull().references(() => orgs.id),
+    title: text('title').notNull(),
+    filename: text('filename').notNull(),
+    mediaType: text('media_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    sha256: text('sha256').notNull(),
+    charCount: integer('char_count').notNull(),
+    chunkCount: integer('chunk_count').notNull(),
+    embeddingModel: text('embedding_model').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    uniqueIndex('knowledge_docs_org_hash_idx').on(t.orgId, t.sha256),
+    index('knowledge_docs_org_idx').on(t.orgId),
+  ],
+);
+
+/** A document can be staged unassigned or shared by any number of assistants. */
+export const knowledgeDocumentAssistants = sqliteTable(
+  'knowledge_document_assistants',
+  {
+    documentId: text('document_id').notNull().references(() => knowledgeDocuments.id),
+    assistantId: text('assistant_id').notNull().references(() => assistants.id),
+    createdAt: now(),
+  },
+  (t) => [
+    uniqueIndex('knowledge_doc_assistants_idx').on(t.documentId, t.assistantId),
+    index('knowledge_assistant_docs_idx').on(t.assistantId),
+  ],
+);
+
+/** Portable v1 vector store: JSON vectors and brute-force cosine search. */
+export const knowledgeChunks = sqliteTable(
+  'knowledge_chunks',
+  {
+    id: id(),
+    documentId: text('document_id').notNull().references(() => knowledgeDocuments.id),
+    ord: integer('ord').notNull(),
+    text: text('text').notNull(),
+    embedding: text('embedding').notNull(), // JSON number[]
+    embeddingModel: text('embedding_model').notNull(),
+    createdAt: now(),
+  },
+  (t) => [
+    uniqueIndex('knowledge_chunks_doc_ord_idx').on(t.documentId, t.ord),
+    index('knowledge_chunks_model_idx').on(t.embeddingModel),
+  ],
+);
 
 /**
  * State: open | ai_active | agent_active | snoozed | resolved
@@ -154,6 +210,8 @@ export const conversations = sqliteTable(
     inboxId: text('inbox_id').notNull().references(() => inboxes.id),
     contactId: text('contact_id').notNull().references(() => contacts.id),
     channel: text('channel').notNull().default('web'), // web | voice | email | api
+    /** Visitor-selected language for this conversation: en | zh. */
+    language: text('language'),
     state: text('state').notNull().default('open'),
     assigneeId: text('assignee_id').references(() => users.id),
     subject: text('subject'),

@@ -1,0 +1,1 @@
+ALTER TABLE `assistants` ADD `api_key` text;

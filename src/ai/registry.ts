@@ -1,5 +1,7 @@
 import { config } from '../config.js';
+import { DeepSeekProvider } from './deepseek.js';
 import { OllamaProvider } from './ollama.js';
+import { OpenAIProvider } from './openai.js';
 import type { ChatProvider } from './provider.js';
 
 const providers = new Map<string, ChatProvider>();
@@ -18,5 +20,8 @@ export function listProviders(): ChatProvider[] {
   return [...providers.values()];
 }
 
-registerProvider(new OllamaProvider());
-// M1: registerProvider(new OpenAIProvider()), AnthropicProvider, and fallback chains.
+for (const [id, baseUrl] of Object.entries(config.ai.ollamaEndpoints)) {
+  registerProvider(new OllamaProvider(id, baseUrl));
+}
+registerProvider(new OpenAIProvider());
+registerProvider(new DeepSeekProvider());

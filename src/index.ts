@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import cors from '@fastify/cors';
+import multipart from '@fastify/multipart';
 import fastifyStatic from '@fastify/static';
 import Fastify from 'fastify';
 import { config } from './config.js';
@@ -25,6 +26,16 @@ const app = Fastify({ logger: { transport: undefined, level: 'info' } });
  * on other domains uses the visitor routes, which take no cookie.
  */
 await app.register(cors, { origin: false });
+await app.register(multipart, {
+  // Knowledge remains one file, while issue reports may include several pieces
+  // of evidence. Individual issue routes apply their tighter 10 MiB limit.
+  limits: {
+    files: config.issueUploads.maxFiles,
+    fields: 2,
+    parts: config.issueUploads.maxFiles + 2,
+    fileSize: config.knowledge.maxFileBytes,
+  },
+});
 
 // Staff pages are protected before the static handler can serve them. The HTML
 // itself is not secret, but serving a login-less workspace shell invites

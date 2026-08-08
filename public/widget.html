@@ -9,17 +9,22 @@
           --me:#2b6cb0; --ai:#1f2530; --sys:#3a2f16; }
   * { box-sizing:border-box; }
   body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-         background:var(--bg); color:var(--text); height:100vh; display:flex; justify-content:center; }
-  .wrap { width:min(460px,100%); display:flex; flex-direction:column; border-left:1px solid var(--line);
-          border-right:1px solid var(--line); background:var(--panel); }
-  header { padding:14px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:10px; }
-  header h1 { font-size:15px; margin:0; font-weight:600; }
-  header .state { font-size:11px; color:var(--dim); margin-left:auto; }
+         background:var(--bg); color:var(--text); min-height:100vh; min-height:100dvh; height:100vh; height:100dvh;
+         display:flex; justify-content:center; overflow:hidden; }
+  .wrap { width:min(460px,100vw); min-width:0; height:100%; display:flex; flex-direction:column;
+          border-left:1px solid var(--line); border-right:1px solid var(--line); background:var(--panel); }
+  header { min-width:0; padding:14px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:10px; }
+  header h1 { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; margin:0; font-weight:600; }
+  header .state { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; color:var(--dim); margin-left:auto; }
+  .window-actions { display:none; gap:5px; margin-left:8px; }
+  .window-actions button { width:25px; height:24px; padding:0; background:transparent; color:var(--dim);
+                           border:1px solid var(--line); border-radius:6px; cursor:pointer; }
+  .window-actions button:hover { color:var(--text); }
   .convs { padding:8px 16px; border-bottom:1px solid var(--line); display:flex; gap:6px; flex-wrap:wrap; }
   .convs button { background:#20252f; color:var(--dim); border:1px solid var(--line); border-radius:99px;
                   padding:3px 10px; font-size:11px; cursor:pointer; }
   .convs button.active { color:var(--text); border-color:#3d68a8; }
-  #log { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+  #log { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:16px; display:flex; flex-direction:column; gap:10px; }
   .msg { max-width:82%; padding:8px 12px; border-radius:12px; white-space:pre-wrap; word-wrap:break-word; }
   .msg.contact { background:var(--me); align-self:flex-end; border-bottom-right-radius:3px; }
   .msg.ai, .msg.agent { background:var(--ai); align-self:flex-start; border-bottom-left-radius:3px; }
@@ -30,35 +35,138 @@
   .msg a { color:inherit; text-decoration:underline; text-underline-offset:2px; word-break:break-all; }
   .msg.ai a, .msg.agent a { color:#8ab6f0; }
   .who { font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin-bottom:2px; }
-  form { display:flex; gap:8px; padding:12px 16px; border-top:1px solid var(--line); }
-  input { flex:1; background:#0c0e12; border:1px solid var(--line); color:var(--text);
+  form { min-width:0; display:flex; gap:8px; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); }
+  input { min-width:0; flex:1; background:#0c0e12; border:1px solid var(--line); color:var(--text);
           border-radius:8px; padding:9px 12px; font:inherit; }
   input:focus { outline:none; border-color:#3d68a8; }
   button.send { background:var(--me); color:#fff; border:0; border-radius:8px; padding:9px 16px;
                 font:inherit; cursor:pointer; }
-  .bar { display:flex; gap:8px; padding:0 16px 12px; }
-  .bar button { flex:1; background:transparent; color:var(--dim); border:1px solid var(--line);
+  .bar { min-width:0; display:flex; gap:8px; padding:0 16px 12px; }
+  .bar button { min-width:0; flex:1; background:transparent; color:var(--dim); border:1px solid var(--line);
+                border-radius:8px; padding:7px; font-size:12px; cursor:pointer; }
+  .bar select { flex:0 0 auto; background:transparent; color:var(--dim); border:1px solid var(--line);
                 border-radius:8px; padding:7px; font-size:12px; cursor:pointer; }
   .bar button:hover { color:var(--text); }
+  .attachments { display:flex; flex-direction:column; gap:4px; margin-top:9px; padding-top:8px; border-top:1px solid var(--line); }
+  .attachments a { color:#8ab6f0; font-size:12px; text-decoration:underline; word-break:break-all; }
   .cursor::after { content:'▍'; animation:blink 1s steps(2) infinite; }
   @keyframes blink { 50% { opacity:0; } }
+  body.popup { background:transparent; align-items:flex-start; }
+  body.popup .wrap { position:fixed; left:24px; top:24px; width:min(620px,calc(100vw - 48px)); min-width:340px;
+                     height:min(760px,calc(100vh - 48px)); height:min(760px,calc(100dvh - 48px)); min-height:420px;
+                     max-height:none; resize:both; overflow:hidden; border-radius:12px;
+                     box-shadow:0 18px 60px #000b; border:1px solid #3b4352; }
+  body.popup .window-actions { display:flex; }
+  body.popup .wrap.maximized { left:12px !important; top:12px !important; width:calc(100vw - 24px) !important;
+                               height:calc(100vh - 24px) !important; height:calc(100dvh - 24px) !important; resize:none; }
+  .issue-layer { position:fixed; inset:0; z-index:5; display:none; align-items:center; justify-content:center;
+                 padding:max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); background:#0009; }
+  .issue-layer.open { display:flex; }
+  form.issue-modal { display:block; border-top:0; }
+  .issue-modal { position:relative; width:min(560px,100%); min-height:390px; max-height:calc(100vh - 24px); max-height:calc(100dvh - 24px); overflow:auto; resize:both;
+                 min-width:340px; background:var(--panel); border:1px solid #3b4352; border-radius:10px;
+                 box-shadow:0 18px 60px #000b; padding:18px; }
+  .issue-modal-head { display:flex; align-items:center; gap:10px; margin:-18px -18px 14px; padding:14px 16px;
+                       border-bottom:1px solid var(--line); cursor:move; user-select:none; touch-action:none; }
+  .issue-modal h2 { margin:0; font-size:16px; }
+  .issue-modal-tools { margin-left:auto; display:flex; gap:5px; }
+  .issue-modal-tools button { width:28px; height:26px; padding:0; background:transparent; color:var(--dim);
+                              border:1px solid var(--line); border-radius:6px; cursor:pointer; }
+  .issue-modal-tools button:hover { color:var(--text); border-color:#3d68a8; }
+  .issue-modal.fullscreen { position:fixed; left:12px !important; top:12px !important; width:calc(100vw - 24px) !important;
+                            height:calc(100vh - 24px) !important; height:calc(100dvh - 24px) !important;
+                            max-width:none; max-height:none; resize:none; }
+  .issue-modal p { color:var(--dim); font-size:12px; margin:0 0 14px; }
+  .issue-modal label { display:block; color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.06em; margin:10px 0 4px; }
+  .issue-modal input, .issue-modal textarea { width:100%; background:#0c0e12; color:var(--text); border:1px solid var(--line);
+                                               border-radius:7px; padding:8px 10px; font:inherit; }
+  .issue-modal textarea { min-height:108px; resize:vertical; }
+  .issue-modal input[type=file] { padding:7px; font-size:12px; }
+  .issue-files, .issue-hint, .issue-error { min-height:16px; margin-top:5px; font-size:11px; color:var(--dim); }
+  .issue-error { color:#e08a8a; }
+  .issue-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
+  .issue-actions button { border:0; border-radius:7px; padding:8px 12px; font:inherit; cursor:pointer; }
+  #issue-cancel { background:transparent; border:1px solid var(--line); color:var(--dim); }
+  #issue-submit { background:var(--me); color:#fff; }
+
+  @media (max-width:480px) {
+    header { padding:11px 12px; gap:7px; }
+    header h1 { font-size:14px; }
+    .window-actions { margin-left:2px; }
+    .convs { padding:7px 12px; overflow-x:auto; flex-wrap:nowrap; scrollbar-width:thin; }
+    .convs button { flex:0 0 auto; min-height:30px; }
+    #log { padding:12px; gap:8px; }
+    .msg { max-width:91%; padding:8px 10px; }
+    .bar { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); padding:0 12px 10px; gap:7px; }
+    .bar button, .bar select { min-height:38px; font-size:12px; }
+    .bar select { width:100%; min-width:0; }
+    form { padding:10px 12px calc(10px + env(safe-area-inset-bottom)); gap:7px; }
+    form input { font-size:16px; }
+    button.send { padding:9px 12px; flex:0 0 auto; min-height:42px; }
+    body.popup .wrap { left:8px; top:8px; width:calc(100vw - 16px); min-width:0; height:calc(100vh - 16px); height:calc(100dvh - 16px); min-height:0; resize:none; border-radius:10px; }
+    body.popup .wrap.maximized { left:4px !important; top:4px !important; width:calc(100vw - 8px) !important;
+                                 height:calc(100vh - 8px) !important; height:calc(100dvh - 8px) !important; }
+    .issue-layer { align-items:flex-end; padding:8px; }
+    .issue-modal { width:100%; min-width:0; max-height:calc(100vh - 16px); max-height:calc(100dvh - 16px); resize:none; border-radius:10px; padding:14px; }
+    .issue-modal-head { margin:-14px -14px 12px; padding:12px 14px; cursor:default; }
+    .issue-modal-tools { display:none; }
+    .issue-modal input, .issue-modal textarea, .issue-modal select { font-size:16px; }
+    .issue-modal textarea { min-height:92px; }
+    .issue-actions button { min-height:42px; flex:1; }
+  }
+
+  @media (max-width:340px) {
+    .bar { grid-template-columns:1fr; }
+    .bar button, .bar select { width:100%; }
+    header .state { display:none; }
+    .issue-hint, .issue-files { word-break:break-word; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>Micstec Support</h1>
+    <h1 id="title">Micstec Support</h1>
     <span class="state" id="state">connecting…</span>
+    <span class="window-actions"><button id="window-close" type="button" title="Close" aria-label="Close">✕</button><button id="window-fullscreen" type="button" title="Full screen" aria-label="Full screen">⛶</button></span>
   </header>
   <div class="convs" id="convs"></div>
   <div id="log"></div>
   <div class="bar">
     <button id="new">+ New conversation</button>
     <button id="human">Talk to a human</button>
+    <button id="report">Report issue</button>
+    <select id="language" aria-label="Language">
+      <option value="en">English</option>
+      <option value="zh">中文</option>
+    </select>
   </div>
   <form id="form">
     <input id="input" placeholder="Type a message…" autocomplete="off" />
     <button class="send" type="submit">Send</button>
+  </form>
+</div>
+
+<div class="issue-layer" id="issue-layer" aria-hidden="true">
+  <form class="issue-modal" id="issue-form">
+    <div class="issue-modal-head" id="issue-modal-head">
+      <h2 id="issue-heading">Report an issue</h2>
+      <div class="issue-modal-tools"><button type="button" id="issue-fullscreen" title="Full screen" aria-label="Full screen">⛶</button></div>
+    </div>
+    <p id="issue-intro">Send this report directly to the support team.</p>
+    <label for="issue-title" id="issue-title-label">Issue title</label>
+    <input id="issue-title" name="title" maxlength="200" required autocomplete="off" />
+    <label for="issue-details" id="issue-details-label">Issue details</label>
+    <textarea id="issue-details" name="details" maxlength="4000" required></textarea>
+    <label for="issue-files" id="issue-files-label">Attachments</label>
+    <input id="issue-files" name="files" type="file" multiple />
+    <div class="issue-hint" id="issue-hint">Up to 5 files, 10 MB each. Images and screenshots are supported.</div>
+    <div class="issue-files" id="issue-file-list"></div>
+    <div class="issue-error" id="issue-error" role="alert"></div>
+    <div class="issue-actions">
+      <button type="button" id="issue-cancel">Cancel</button>
+      <button type="submit" id="issue-submit">Submit report</button>
+    </div>
   </form>
 </div>
 

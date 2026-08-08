@@ -36,6 +36,10 @@ export interface ToolCall {
 export interface ChatRequest {
   messages: ChatMessage[];
   model?: string;
+  /** Provider credential supplied by the assistant configuration. */
+  apiKey?: string;
+  /** Optional provider endpoint override for compatible adapters. */
+  baseUrl?: string;
   temperature?: number;
   maxTokens?: number;
   /**

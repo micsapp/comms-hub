@@ -16,10 +16,11 @@ let tab = 'overview';
 
 // --- api ---------------------------------------------------------------
 
-async function api(path, { method = 'GET', body, base = '/api/admin' } = {}) {
+async function api(path, { method = 'GET', body, formData, base = '/api/admin' } = {}) {
   const res = await fetch(`${base}${path}`, {
     method,
-    ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    ...(formData ? { body: formData }
+      : body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}),
   });
   // Session gone or privileges revoked — back to the login page rather than
   // leaving a panel full of "failed to load".
@@ -46,6 +47,10 @@ function errorText(d) {
     unknown_assistant: 'unknown assistant',
     not_found: 'not found',
     no_fields: 'nothing to update',
+    file_required: 'choose a document to upload',
+    empty_file: 'the selected file is empty',
+    file_too_large: 'the file exceeds the upload limit',
+    duplicate_document: 'this file is already in the organization knowledge base',
   };
   if (map[d.error]) return map[d.error];
   // zod validation errors come back as a message string
@@ -63,7 +68,31 @@ function toast(msg, bad = false) {
 const esc = (s) =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+/** Render assistant output as text, except for safe http(s) links. */
+function renderRichText(el, text) {
+  el.textContent = '';
+  const pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"'\u3002\uff0c\uff09)]+)/g;
+  let last = 0;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) el.appendChild(document.createTextNode(text.slice(last, match.index)));
+    const url = match[2] || match[3];
+    const label = match[1] || url;
+    const trimmed = url.replace(/[.,;:!?]+$/, '');
+    const link = document.createElement('a');
+    link.href = trimmed;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = label;
+    el.appendChild(link);
+    if (trimmed !== url) el.appendChild(document.createTextNode(url.slice(trimmed.length)));
+    last = pattern.lastIndex;
+  }
+  if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+}
+
 const when = (ms) => (ms ? new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
+const bytes = (n) => n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
 
 function table(cols, rows, renderRow) {
   if (!rows.length) return `<div class="empty">Nothing here yet.</div>`;
@@ -78,40 +107,101 @@ function head(title, n, addLabel) {
 
 // --- modal -------------------------------------------------------------
 
+function modalFrame(title, content) {
+  return `<div class="modal-head" data-drag-handle>
+      <h3>${esc(title)}</h3>
+      <div class="modal-tools"><button type="button" id="modal-close" title="Close" aria-label="Close">✕</button><button type="button" id="modal-fullscreen" title="Full screen" aria-label="Full screen">⛶</button></div>
+    </div><div class="modal-content">${content}</div>`;
+}
+
+function resetModal() {
+  el.modal.classList.remove('fullscreen');
+  el.modal.style.cssText = '';
+}
+
+function closeModal() {
+  el.scrim.classList.remove('open');
+  el.modal.innerHTML = '';
+  resetModal();
+}
+
+/** Give every modal the same maximize and pointer-drag behavior. */
+function wireModalShell() {
+  const handle = el.modal.querySelector('[data-drag-handle]');
+  const maximize = el.modal.querySelector('#modal-fullscreen');
+  maximize?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    el.modal.classList.toggle('fullscreen');
+    maximize.textContent = el.modal.classList.contains('fullscreen') ? '↙' : '⛶';
+    maximize.title = el.modal.classList.contains('fullscreen') ? 'Restore size' : 'Full screen';
+  });
+  el.modal.querySelector('#modal-close')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    closeModal();
+  });
+
+  let drag;
+  handle?.addEventListener('pointerdown', (event) => {
+    if (el.modal.classList.contains('fullscreen') || event.button !== 0 || event.target.closest('button')) return;
+    const rect = el.modal.getBoundingClientRect();
+    el.modal.style.position = 'fixed';
+    el.modal.style.left = `${rect.left}px`;
+    el.modal.style.top = `${rect.top}px`;
+    el.modal.style.margin = '0';
+    drag = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
+    handle.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  handle?.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    const left = Math.max(8, Math.min(window.innerWidth - 80, drag.left + event.clientX - drag.x));
+    const top = Math.max(8, Math.min(window.innerHeight - 50, drag.top + event.clientY - drag.y));
+    el.modal.style.left = `${left}px`;
+    el.modal.style.top = `${top}px`;
+  });
+  const stop = () => { drag = null; };
+  handle?.addEventListener('pointerup', stop);
+  handle?.addEventListener('pointercancel', stop);
+}
+
 /**
  * fields: [{ key, label, type, value, options, hint, required }]
  * Resolves with the values object, or null if cancelled.
  */
 function form(title, fields, onSubmit) {
-  el.modal.innerHTML = `<h3>${esc(title)}</h3>
+  el.modal.innerHTML = modalFrame(title, `
     ${fields.map(field).join('')}
     <div class="err" id="err"></div>
     <div class="acts">
       <button class="btn ghost" id="cancel">Cancel</button>
       <button class="btn" id="save">Save</button>
-    </div>`;
+    </div>`);
   el.scrim.classList.add('open');
+  wireModalShell();
 
-  const close = () => {
-    el.scrim.classList.remove('open');
-    el.modal.innerHTML = '';
-  };
+  const close = closeModal;
   el.modal.querySelector('#cancel').onclick = close;
   el.scrim.onclick = (e) => { if (e.target === el.scrim) close(); };
 
-  el.modal.querySelector('#save').onclick = async () => {
+  const save = el.modal.querySelector('#save');
+  save.onclick = async () => {
     const values = {};
     for (const f of fields) {
       const node = el.modal.querySelector(`[name="${f.key}"]`);
-      values[f.key] = f.type === 'checkbox' ? node.checked : node.value;
+      values[f.key] = f.type === 'checkbox' ? node.checked : f.type === 'file' ? node.files[0] : node.value;
     }
     const err = el.modal.querySelector('#err');
     err.textContent = '';
+    save.disabled = true;
+    const previousLabel = save.textContent;
+    save.textContent = fields.some((f) => f.type === 'file') ? 'Indexing…' : 'Saving…';
     try {
       await onSubmit(values);
       close();
     } catch (e) {
       err.textContent = e.message;
+      save.disabled = false;
+      save.textContent = previousLabel;
     }
   };
   // First text input focused so the form is keyboard-usable immediately.
@@ -132,18 +222,21 @@ function field(f) {
         }).join('')}</select>`
       : f.type === 'textarea'
       ? `<textarea name="${f.key}">${esc(v)}</textarea>`
-      : `<input name="${f.key}" type="text" value="${esc(v)}" />`;
+      : f.type === 'file'
+      ? `<input name="${f.key}" type="file" accept="${esc(f.accept ?? '')}" />`
+      : `<input name="${f.key}" type="${f.type === 'password' ? 'password' : 'text'}" value="${esc(v)}" />`;
   return `<div class="field"><label>${esc(f.label)}</label>${input}
     ${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ''}</div>`;
 }
 
 async function confirmDanger(title, message, onYes) {
-  el.modal.innerHTML = `<h3>${esc(title)}</h3><p class="muted" style="font-size:13px">${message}</p>
+  el.modal.innerHTML = modalFrame(title, `<p class="muted" style="font-size:13px">${message}</p>
     <div class="err" id="err"></div>
     <div class="acts"><button class="btn ghost" id="cancel">Cancel</button>
-    <button class="btn danger" id="yes">Delete</button></div>`;
+    <button class="btn danger" id="yes">Delete</button></div>`);
   el.scrim.classList.add('open');
-  const close = () => { el.scrim.classList.remove('open'); el.modal.innerHTML = ''; };
+  wireModalShell();
+  const close = closeModal;
   el.modal.querySelector('#cancel').onclick = close;
   el.scrim.onclick = (e) => { if (e.target === el.scrim) close(); };
   el.modal.querySelector('#yes').onclick = async () => {
@@ -166,6 +259,7 @@ const tabs = {
         ${tile(c.users, 'staff users')}
         ${tile(c.assistants, 'assistants')}
         ${tile(c.inboxes, 'inboxes')}
+        ${tile(c.documents, 'knowledge docs')}
       </div>
       <h3 class="sub">Conversations by state</h3>
       ${states.length ? `<div class="tiles">${states.map(([k, n]) => tile(n, k)).join('')}</div>`
@@ -208,24 +302,70 @@ const tabs = {
   },
 
   async assistants() {
-    const rows = await api(`/assistants?orgId=${encodeURIComponent(orgId)}`);
+    const [rows, inboxes] = await Promise.all([
+      api(`/assistants?orgId=${encodeURIComponent(orgId)}`),
+      api(`/inboxes?orgId=${encodeURIComponent(orgId)}`),
+    ]);
+    const clientLinks = (assistant) => inboxes
+      .filter((inbox) => inbox.assistantId === assistant.id)
+      .map((inbox) => {
+        const url = new URL('/widget.html', window.location.origin);
+        url.searchParams.set('org', orgId);
+        url.searchParams.set('inbox', inbox.id);
+        url.searchParams.set('popup', '1');
+        const href = url.toString();
+        return `<a class="client-url mono" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(inbox.name)} in a new tab">${esc(href)} ↗</a>`;
+      });
     el.view.innerHTML = head('Assistants', `${rows.length}`, '+ Add assistant') +
-      table(['Name', 'Provider / model', 'Params', 'Enabled', ''], rows, (a) => `<tr>
+      table(['Name', 'Provider / model', 'Client URL', 'Params', 'Enabled', ''], rows, (a) => `<tr>
         <td>${esc(a.name)}<div class="muted mono" style="font-size:11px">${esc(a.id)}</div></td>
         <td class="mono">${esc(a.provider)} / ${esc(a.model)}</td>
+        <td>${clientLinks(a).join('') || '<span class="muted">No inbox assigned</span>'}</td>
         <td class="mono trunc">${esc(a.params)}</td>
         <td><span class="pill ${a.enabled ? 'on' : 'off'}">${a.enabled ? 'on' : 'off'}</span></td>
         <td class="acts">
+          <button class="btn ghost" data-test="${a.id}">Test</button>
           <button class="btn ghost" data-edit="${a.id}">Edit</button>
           <button class="btn danger" data-del="${a.id}">Delete</button>
         </td></tr>`);
 
     bind('#add', () => assistantForm(null));
+    bindAll('[data-test]', (id) => assistantTestModal(rows.find((r) => r.id === id)));
     bindAll('[data-edit]', (id) => assistantForm(rows.find((r) => r.id === id)));
     bindAll('[data-del]', (id) => {
       const a = rows.find((r) => r.id === id);
-      confirmDanger('Delete assistant', `Delete <b>${esc(a.name)}</b>? Inboxes using it must be repointed first.`,
+      confirmDanger('Delete assistant', `Delete <b>${esc(a.name)}</b>? Inboxes must be repointed and knowledge documents removed first.`,
         async () => { await api(`/assistants/${id}`, { method: 'DELETE' }); toast('Assistant deleted'); render(); });
+    });
+  },
+
+  async knowledge() {
+    const [rows, assistants] = await Promise.all([
+      api(`/knowledge?orgId=${encodeURIComponent(orgId)}`),
+      api(`/assistants?orgId=${encodeURIComponent(orgId)}`),
+    ]);
+    const assistantName = (id) => assistants.find((a) => a.id === id)?.name ?? `${id} (missing)`;
+    el.view.innerHTML = head('Knowledge', `${rows.length} documents`, '+ Upload document')
+      + '<p class="muted" style="font-size:12px;margin:-6px 0 16px">Upload documents unassigned or share them with multiple assistants. Supported: Markdown, TXT, HTML, PDF, and DOCX. Maximum 20 MB per file.</p>'
+      + table(['Document', 'Assistant', 'Size', 'Index', 'Uploaded', ''], rows, (d) => `<tr>
+        <td>${esc(d.title)}<div class="muted mono" style="font-size:11px">${esc(d.filename)}</div></td>
+        <td>${d.assistantIds.length
+          ? d.assistantIds.map((id) => `<span class="pill on">${esc(assistantName(id))}</span>`).join(' ')
+          : '<span class="pill off">unassigned</span>'}</td>
+        <td class="muted">${bytes(d.sizeBytes)}<div>${Number(d.charCount).toLocaleString()} chars</div></td>
+        <td><span class="pill on">${d.chunkCount} chunks</span><div class="muted mono" style="font-size:11px">${esc(d.embeddingModel)}</div></td>
+        <td class="muted">${when(d.createdAt)}</td>
+        <td class="acts">
+          <button class="btn ghost" data-manage="${d.id}">Manage</button>
+          <button class="btn danger" data-del="${d.id}">Delete</button>
+        </td></tr>`);
+
+    bind('#add', () => knowledgeForm(assistants));
+    bindAll('[data-manage]', (id) => knowledgeAssignmentForm(rows.find((row) => row.id === id), assistants));
+    bindAll('[data-del]', (id) => {
+      const d = rows.find((row) => row.id === id);
+      confirmDanger('Delete knowledge document', `Delete <b>${esc(d.title)}</b> and all of its indexed chunks?`,
+        async () => { await api(`/knowledge/${id}`, { method: 'DELETE' }); toast('Document deleted'); render(); });
     });
   },
 
@@ -329,6 +469,46 @@ function userForm(u) {
   });
 }
 
+function knowledgeForm(assistants) {
+  form('Upload knowledge document', [
+    { key: 'assistantId', label: 'Initial assistant (optional)', type: 'select', value: '',
+      options: [['', '— leave unassigned —'], ...assistants.map((a) => [a.id, a.name])],
+      hint: 'You can assign this document to multiple assistants after indexing.' },
+    { key: 'title', label: 'Display title (optional)', value: '', hint: 'Defaults to the filename.' },
+    { key: 'file', label: 'Document', type: 'file', accept: '.md,.markdown,.txt,.html,.htm,.pdf,.docx',
+      hint: 'Text-based files only. Scanned PDFs require OCR first. The original file is not retained.' },
+  ], async (v) => {
+    if (!v.file) throw new Error('choose a document to upload');
+    const data = new FormData();
+    data.append('file', v.file);
+    const query = new URLSearchParams({ orgId });
+    if (v.assistantId) query.set('assistantId', v.assistantId);
+    if (v.title.trim()) query.set('title', v.title.trim());
+    await api(`/knowledge?${query}`, { method: 'POST', formData: data });
+    toast('Document indexed');
+    render();
+  });
+}
+
+function knowledgeAssignmentForm(document, assistants) {
+  form(`Manage assistants — ${document.title}`, assistants.map((assistant, index) => ({
+    key: `assistant_${index}`,
+    label: assistant.name,
+    type: 'checkbox',
+    value: document.assistantIds.includes(assistant.id),
+  })), async (values) => {
+    const assistantIds = assistants
+      .filter((_assistant, index) => values[`assistant_${index}`])
+      .map((assistant) => assistant.id);
+    await api(`/knowledge/${document.id}/assistants`, {
+      method: 'PATCH',
+      body: { assistantIds },
+    });
+    toast(assistantIds.length ? 'Assistant access updated' : 'Document left unassigned');
+    render();
+  });
+}
+
 function passwordForm(u) {
   form(`Set password — ${u.name}`, [
     { key: 'password', label: 'New password', value: '',
@@ -374,20 +554,87 @@ async function assistantForm(a) {
     return options.length ? options : [['', '— no models available —']];
   };
 
+  const actionDefaults = {
+    talkToHuman: { enabled: true, label: 'Talk to a human', message: 'I would like to talk to a human please' },
+    reportIssue: { enabled: true, label: 'Report issue', message: 'I would like to report an issue' },
+  };
+  let paramsForForm = {};
+  try {
+    const parsed = JSON.parse(a?.params || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) paramsForForm = parsed;
+  } catch {
+    // The API validates params, but keep the editor usable if an old row is bad.
+  }
+  const configuredActions = paramsForForm.actions && typeof paramsForForm.actions === 'object'
+    ? paramsForForm.actions : {};
+  const actionValue = (name, key) => {
+    const value = configuredActions[name]?.[key];
+    return key === 'enabled' ? (typeof value === 'boolean' ? value : actionDefaults[name][key])
+      : (typeof value === 'string' && value.trim() ? value : actionDefaults[name][key]);
+  };
+  const configuredLanguage = paramsForForm.language && typeof paramsForForm.language === 'object'
+    ? paramsForForm.language : {};
+  const languageMode = ['switch', 'en', 'zh'].includes(configuredLanguage.mode)
+    ? configuredLanguage.mode : 'switch';
+  const languageDefault = configuredLanguage.defaultLanguage === 'zh' ? 'zh' : 'en';
+
   form(a ? 'Edit assistant' : 'Add assistant', [
     { key: 'name', label: 'Name', value: a?.name },
     { key: 'provider', label: 'Provider', type: 'select', value: initialProvider,
-      options: providers.map((p) => p.id) },
+      options: providers.map((p) => [p.id, p.label || p.id]) },
     { key: 'model', label: 'Model', type: 'select', value: initialModel,
       options: modelOptions(initialModels, initialModel),
       hint: 'Loaded live from the selected provider.' },
+    { key: 'apiKey', label: 'Provider API key (OpenAI / DeepSeek)', type: 'password', value: '',
+      hint: a?.hasApiKey ? 'A key is already stored. Leave blank to keep it unchanged.' : 'Required when provider is OpenAI or DeepSeek. It is stored server-side and never displayed again.' },
+    ...(a?.hasApiKey ? [{ key: 'clearApiKey', label: 'Clear stored API key', type: 'checkbox', value: false }] : []),
     { key: 'systemPrompt', label: 'System prompt', type: 'textarea', value: a?.systemPrompt },
     { key: 'params', label: 'Params (JSON)', type: 'textarea', value: a?.params ?? '{"temperature":0.3,"maxTokens":160,"think":false}',
-      hint: 'temperature, maxTokens, think — think:false is required for reasoning models, or the token budget goes to hidden thinking and the reply comes back empty.' },
+      hint: 'temperature, maxTokens, think. Action settings below are saved under actions in this JSON.' },
+    { key: 'languageMode', label: 'AI response language', type: 'select', value: languageMode,
+      options: [['switch', 'Allow visitor to switch (English / Chinese)'], ['en', 'English only'], ['zh', 'Chinese only']],
+      hint: 'The selected mode is enforced in the assistant prompt.' },
+    { key: 'languageDefault', label: 'Default language for switch mode', type: 'select', value: languageDefault,
+      options: [['en', 'English'], ['zh', '简体中文']] },
+    { key: 'talkToHumanEnabled', label: 'Show “Talk to a human” button', type: 'checkbox', value: actionValue('talkToHuman', 'enabled') },
+    { key: 'talkToHumanLabel', label: 'Talk to a human button label', value: actionValue('talkToHuman', 'label') },
+    { key: 'talkToHumanMessage', label: 'Talk to a human trigger message', value: actionValue('talkToHuman', 'message'),
+      hint: 'This message is sent when a visitor clicks the button.' },
+    { key: 'reportIssueEnabled', label: 'Show “Report issue” button', type: 'checkbox', value: actionValue('reportIssue', 'enabled') },
+    { key: 'reportIssueLabel', label: 'Report issue button label', value: actionValue('reportIssue', 'label') },
+    { key: 'reportIssueMessage', label: 'Report issue trigger message', value: actionValue('reportIssue', 'message'),
+      hint: 'This message is sent when a visitor clicks the button.' },
     { key: 'enabled', label: 'Enabled', type: 'checkbox', value: a ? !!a.enabled : true },
   ], async (v) => {
+    let params;
+    try {
+      params = JSON.parse(v.params || '{}');
+    } catch {
+      throw new Error('Params must be valid JSON');
+    }
+    if (!params || typeof params !== 'object' || Array.isArray(params)) {
+      throw new Error('Params must be a JSON object');
+    }
+    params.actions = {
+      talkToHuman: {
+        enabled: !!v.talkToHumanEnabled,
+        label: String(v.talkToHumanLabel || '').trim() || actionDefaults.talkToHuman.label,
+        message: String(v.talkToHumanMessage || '').trim() || actionDefaults.talkToHuman.message,
+      },
+      reportIssue: {
+        enabled: !!v.reportIssueEnabled,
+        label: String(v.reportIssueLabel || '').trim() || actionDefaults.reportIssue.label,
+        message: String(v.reportIssueMessage || '').trim() || actionDefaults.reportIssue.message,
+      },
+    };
+    params.language = {
+      mode: v.languageMode,
+      defaultLanguage: v.languageDefault,
+    };
     const body = { name: v.name, provider: v.provider, model: v.model,
-                   systemPrompt: v.systemPrompt, params: v.params, enabled: v.enabled };
+                   systemPrompt: v.systemPrompt, params: JSON.stringify(params), enabled: v.enabled,
+                   ...(String(v.apiKey || '').trim() ? { apiKey: String(v.apiKey).trim() } : {}),
+                   ...(v.clearApiKey ? { clearApiKey: true } : {}) };
     if (a) await api(`/assistants/${a.id}`, { method: 'PATCH', body });
     else await api('/assistants', { method: 'POST', body: { ...body, orgId } });
     toast(a ? 'Assistant updated' : 'Assistant created');
@@ -414,6 +661,79 @@ async function assistantForm(a) {
 
   modelSelect.disabled = initialModels.length === 0 && !initialModel;
   saveButton.disabled = initialModel === '';
+}
+
+function assistantTestModal(a) {
+  if (!a) return;
+  let params = {};
+  try {
+    const parsed = JSON.parse(a.params || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) params = parsed;
+  } catch {
+    // The assistant API validates this field; retain a usable test window if
+    // an old row contains invalid JSON.
+  }
+  const configuredLanguage = params.language && typeof params.language === 'object' ? params.language : {};
+  const mode = ['switch', 'en', 'zh'].includes(configuredLanguage.mode) ? configuredLanguage.mode : 'switch';
+  const initialLanguage = mode === 'zh' ? 'zh' : 'en';
+  el.modal.className = 'modal test-modal';
+  el.modal.innerHTML = modalFrame(`Test assistant — ${a.name}`, `
+    <div class="test-chat">
+      <div class="test-bar"><span>Private test chat — no customer conversation is created.</span>
+        <select id="test-language" aria-label="Test language">
+          <option value="en">English</option><option value="zh">中文</option>
+        </select>
+      </div>
+      <div class="test-log" id="test-log"></div>
+      <form id="test-form">
+        <input id="test-input" placeholder="Ask this assistant something…" autocomplete="off" />
+        <button class="btn" id="test-send" type="submit">Send</button>
+      </form>
+    </div>`);
+  el.scrim.classList.add('open');
+  wireModalShell();
+
+  const language = el.modal.querySelector('#test-language');
+  const input = el.modal.querySelector('#test-input');
+  const send = el.modal.querySelector('#test-send');
+  const log = el.modal.querySelector('#test-log');
+  const messages = [];
+  language.value = initialLanguage;
+  language.disabled = mode !== 'switch';
+
+  const addMessage = (role, text) => {
+    const bubble = document.createElement('div');
+    bubble.className = `test-msg ${role}`;
+    renderRichText(bubble, text);
+    log.appendChild(bubble);
+    log.scrollTop = log.scrollHeight;
+  };
+
+  el.modal.querySelector('#test-form').onsubmit = async (event) => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    messages.push({ role: 'user', content: text });
+    addMessage('user', text);
+    send.disabled = true;
+    send.textContent = 'Testing…';
+    try {
+      const result = await api(`/assistants/${encodeURIComponent(a.id)}/test`, {
+        method: 'POST',
+        body: { messages, language: language.value },
+      });
+      messages.push({ role: 'assistant', content: result.text });
+      addMessage('assistant', result.text);
+    } catch (error) {
+      addMessage('assistant', `Test failed: ${error.message}`);
+    } finally {
+      send.disabled = false;
+      send.textContent = 'Send';
+      input.focus();
+    }
+  };
+  input.focus();
 }
 
 function inboxForm(i, assistants) {
@@ -506,8 +826,7 @@ el.nav.querySelectorAll('button').forEach((b) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && el.scrim.classList.contains('open')) {
-    el.scrim.classList.remove('open');
-    el.modal.innerHTML = '';
+    closeModal();
   }
 });
 

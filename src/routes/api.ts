@@ -1,4 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { canAccessOrg, selectCredentialActor, type CredentialActor } from '../auth/authorization.js';
 import { loadUser, requireRole, requireWrite } from '../auth/middleware.js';
@@ -12,10 +15,12 @@ import {
 import type { SessionUser } from '../auth/sessions.js';
 import { and, eq } from 'drizzle-orm';
 import { db, schema } from '../db/client.js';
+import { config } from '../config.js';
 import { runAssistantTurn } from '../ai/orchestrator.js';
 import { runCopilot } from '../ai/copilot.js';
 import { listProviders } from '../ai/registry.js';
 import { configuredSources } from '../ai/content/sources.js';
+import { publicAssistantActions } from '../ai/actions.js';
 import {
   appendMessage,
   assign,
@@ -25,8 +30,12 @@ import {
   listConversationsForContact,
   listEventsSince,
   listMessages,
+  reportIssue,
+  setLanguage,
   setState,
+  type IssueAttachment,
 } from '../domain/conversations.js';
+import { assistantLanguageFromParams } from '../ai/language.js';
 
 const StateEnum = z.enum(['open', 'ai_active', 'agent_active', 'awaiting_agent', 'snoozed', 'resolved']);
 
@@ -46,7 +55,40 @@ const LIMITS = {
   create: { limit: 10, windowMs: 60 * 60 * 1000 },
   /** Messages per hour. Well above a real conversation, well below a script. */
   message: { limit: 120, windowMs: 60 * 60 * 1000 },
+  /** Issue reports create a high-priority human handoff, so bound them separately. */
+  issue: { limit: 10, windowMs: 60 * 60 * 1000 },
 };
+
+const issueFields = z.object({
+  title: z.string().trim().min(1).max(200),
+  details: z.string().trim().min(1).max(4000),
+});
+
+type PendingIssueAttachment = Omit<IssueAttachment, 'url'> & { data: Buffer };
+
+function attachmentsFromParts(raw: unknown): IssueAttachment[] {
+  try {
+    const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const rows = (value as { attachments?: unknown })?.attachments;
+    if (!Array.isArray(rows)) return [];
+    return rows.flatMap((row) => {
+      const item = row as Partial<IssueAttachment>;
+      return typeof item.id === 'string'
+        && typeof item.name === 'string'
+        && typeof item.mediaType === 'string'
+        && typeof item.sizeBytes === 'number'
+        && typeof item.url === 'string'
+        ? [item as IssueAttachment]
+        : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function safeDownloadName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120) || 'attachment';
+}
 
 export async function apiRoutes(app: FastifyInstance) {
   /** Staff gate, applied per route so no agent route can silently be public. */
@@ -116,6 +158,7 @@ export async function apiRoutes(app: FastifyInstance) {
       .object({
         orgId: z.string(),
         inboxId: z.string(),
+        language: z.enum(['en', 'zh']).optional(),
         subject: z.string().optional(),
         message: z.string().optional(),
       })
@@ -206,6 +249,7 @@ export async function apiRoutes(app: FastifyInstance) {
     const body = z
       .object({
         body: z.string().min(1).max(4000),
+        language: z.enum(['en', 'zh']).optional(),
         authorType: z.enum(['contact', 'agent', 'system']).default('contact'),
         authorId: z.string().optional(),
         isPrivate: z.boolean().optional(),
@@ -221,6 +265,7 @@ export async function apiRoutes(app: FastifyInstance) {
       if (!gate.ok) {
         return reply.code(429).send({ error: 'rate_limited', retryAfterSeconds: gate.retryAfterSeconds });
       }
+      if (body.language) await setLanguage(id, body.language);
     }
 
     // Authorship is assigned from the credential, never from the request body.
@@ -251,6 +296,112 @@ export async function apiRoutes(app: FastifyInstance) {
     if (aiShouldReply) void runAssistantTurn(id);
 
     return reply.code(201).send(message);
+  });
+
+  /**
+   * Structured visitor issue report with optional evidence. This does not go
+   * through the AI action phrase: it is immediately placed in the human queue.
+   */
+  app.post('/api/conversations/:id/issue-report', async (req, reply) => {
+    const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
+    const found = await conversationFor(req, reply, id);
+    if (!found) return reply;
+    if (found.actor.kind !== 'visitor') return reply.code(403).send({ error: 'visitor_only' });
+    if (!req.isMultipart()) return reply.code(415).send({ error: 'multipart_required' });
+
+    const gate = consume('issue-reports', req.ip, LIMITS.issue.limit, LIMITS.issue.windowMs);
+    if (!gate.ok) return reply.code(429).send({ error: 'rate_limited', retryAfterSeconds: gate.retryAfterSeconds });
+
+    const fields: Record<string, string> = {};
+    const pending: PendingIssueAttachment[] = [];
+    try {
+      for await (const part of req.parts({
+        limits: {
+          files: config.issueUploads.maxFiles,
+          fields: 2,
+          parts: config.issueUploads.maxFiles + 2,
+          fileSize: config.knowledge.maxFileBytes,
+        },
+      })) {
+        if (part.type === 'field') {
+          if (part.fieldname === 'title' || part.fieldname === 'details') fields[part.fieldname] = String(part.value ?? '');
+          continue;
+        }
+        if (part.fieldname !== 'files') {
+          await part.toBuffer();
+          continue;
+        }
+        const data = await part.toBuffer();
+        if (!data.length) continue;
+        if (data.length > config.issueUploads.maxFileBytes) {
+          return reply.code(413).send({ error: 'attachment_too_large' });
+        }
+        pending.push({
+          id: randomUUID(),
+          name: part.filename || 'attachment',
+          mediaType: /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/iu.test(part.mimetype)
+            ? part.mimetype : 'application/octet-stream',
+          sizeBytes: data.length,
+          data,
+        });
+      }
+    } catch (err) {
+      req.log.warn({ err }, 'issue attachment upload failed');
+      return reply.code(400).send({ error: 'invalid_attachment' });
+    }
+
+    const input = issueFields.safeParse(fields);
+    if (!input.success) return reply.code(400).send({ error: 'invalid_issue_report', message: input.error.issues[0]?.message });
+
+    const written: string[] = [];
+    try {
+      await mkdir(config.issueUploads.dir, { recursive: true });
+      for (const attachment of pending) {
+        const path = join(config.issueUploads.dir, attachment.id);
+        await writeFile(path, attachment.data, { flag: 'wx' });
+        written.push(path);
+      }
+      const attachments: IssueAttachment[] = pending.map(({ data: _data, ...attachment }) => ({
+        ...attachment,
+        url: `/api/conversations/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachment.id)}`,
+      }));
+      const message = await reportIssue({
+        conversationId: id,
+        contactId: found.actor.visitor.contactId,
+        title: input.data.title,
+        details: input.data.details,
+        attachments,
+      });
+      return reply.code(201).send(message);
+    } catch (err) {
+      await Promise.all(written.map((path) => unlink(path).catch(() => undefined)));
+      req.log.error({ err }, 'could not save issue report');
+      return reply.code(500).send({ error: 'issue_report_failed' });
+    }
+  });
+
+  /** Download a report attachment only from a conversation the caller may read. */
+  app.get('/api/conversations/:id/attachments/:attachmentId', async (req, reply) => {
+    const { id, attachmentId } = z.object({ id: z.string().min(1), attachmentId: z.string().uuid() }).parse(req.params);
+    const found = await conversationFor(req, reply, id);
+    if (!found) return reply;
+
+    const messages = await listMessages(id, found.actor.kind === 'staff');
+    const attachment = messages
+      .flatMap((message) => attachmentsFromParts(message.contentParts))
+      .find((item) => item.id === attachmentId);
+    if (!attachment) return reply.code(404).send({ error: 'not_found' });
+
+    try {
+      const data = await readFile(join(config.issueUploads.dir, attachment.id));
+      return reply
+        .type(attachment.mediaType)
+        .header('x-content-type-options', 'nosniff')
+        .header('content-disposition', `attachment; filename="${safeDownloadName(attachment.name)}"`)
+        .send(data);
+    } catch {
+      return reply.code(404).send({ error: 'attachment_missing' });
+    }
   });
 
   /** Reconnect replay — everything after the client's last seen seq. */
@@ -355,6 +506,37 @@ export async function apiRoutes(app: FastifyInstance) {
   app.get('/api/inboxes', async (req) => {
     const { orgId } = z.object({ orgId: z.string() }).parse(req.query);
     return db.select().from(schema.inboxes).where(eq(schema.inboxes.orgId, orgId));
+  });
+
+  /**
+   * Public, non-sensitive assistant settings used by the anonymous widget.
+   * Never return the assistant prompt or generation params here: the widget
+   * only needs labels and trigger messages for its visitor actions.
+   */
+  app.get('/api/inboxes/:id/assistant-actions', async (req, reply) => {
+    const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
+    const { orgId } = z.object({ orgId: z.string().min(1) }).parse(req.query);
+    const [inbox] = await db
+      .select({ assistantId: schema.inboxes.assistantId })
+      .from(schema.inboxes)
+      .where(and(eq(schema.inboxes.id, id), eq(schema.inboxes.orgId, orgId)))
+      .limit(1);
+    if (!inbox) return reply.code(404).send({ error: 'not_found' });
+
+    let params = '{}';
+    if (inbox.assistantId) {
+      const [assistant] = await db
+        .select({ params: schema.assistants.params, enabled: schema.assistants.enabled })
+        .from(schema.assistants)
+        .where(and(eq(schema.assistants.id, inbox.assistantId), eq(schema.assistants.orgId, orgId)))
+        .limit(1);
+      if (assistant?.enabled) params = assistant.params;
+    }
+
+    return {
+      actions: publicAssistantActions(params),
+      language: assistantLanguageFromParams(params),
+    };
   });
 
   // --- ops ---------------------------------------------------------------

@@ -45,6 +45,7 @@ export async function retrieve(
   source: ContentSource,
   query: string,
   carryId?: string,
+  forceRecent = false,
 ): Promise<Grounding | null> {
   const trimmed = query.trim();
   if (trimmed.length < (source.config.minChars ?? 2)) return null;
@@ -57,7 +58,22 @@ export async function retrieve(
     if (stats) return { block: formatStats(source, trimmed, stats), results: [], source };
   }
 
-  const results = await source.search(trimmed);
+  // Search relevance is not publication order. A request for the newest posts
+  // must use the site's chronological endpoint, otherwise an old high-ranking
+  // hit can be presented as "latest". When a topic is included (for example
+  // "latest movie"), first keep matching fresh posts; if none are fresh, fall
+  // back to a topic search rather than pretending an unrelated post is a match.
+  const wantsRecent = forceRecent || shouldUseRecent(trimmed);
+  let results: ContentResult[] | null;
+  if (wantsRecent) {
+    const recent = await source.recent();
+    if (recent === null) return null;
+    const topic = recentTopic(trimmed);
+    const matching = topic ? recent.filter((result) => matchesTopic(result, topic)) : recent;
+    results = matching.length || !topic ? matching : await source.search(topic);
+  } else {
+    results = await source.search(trimmed);
+  }
   if (results === null) return null;
 
   await expandTopPost(source, results);
@@ -68,6 +84,36 @@ export async function retrieve(
   const carried = carryId ? await source.get(carryId, source.config.detailChars ?? 1400) : null;
 
   return { block: formatBlock(source, trimmed, results, carried), results, source };
+}
+
+const RECENT_WORDS = /最新|最近|近期|新发|新帖|新内容|\b(latest|newest|recent|new)\b/iu;
+const AFFIRMATIVE = /^(?:yes|yeah|yep|sure|ok|okay|好的|好|是|要|可以|行)[!.！。]?$/iu;
+
+/**
+ * "yes" only means "show recent posts" when it follows an assistant turn
+ * about recent content. The caller has the history, so it provides that turn.
+ */
+export function shouldUseRecent(query: string, previousAssistantText = ''): boolean {
+  return RECENT_WORDS.test(query)
+    || (AFFIRMATIVE.test(query.trim()) && RECENT_WORDS.test(previousAssistantText));
+}
+
+function recentTopic(query: string): string {
+  return query
+    .replace(RECENT_WORDS, ' ')
+    .replace(/\b(show|me|the|a|an|post|posts|article|articles|content|please|can|could|you|give|list|what'?s)\b/giu, ' ')
+    .replace(/(给我|显示|看(?:看|一下)?|帖子|文章|内容|请|推荐|列出)/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function matchesTopic(result: ContentResult, topic: string): boolean {
+  const haystack = `${result.title}\n${result.excerpt}\n${result.section ?? ''}`.toLowerCase();
+  const terms = new Set([topic.toLowerCase()]);
+  // FGOA's corpus is Chinese while visitors often ask in English. This small
+  // alias keeps the common "latest movie" request chronological and grounded.
+  if (/movie|film|电影/iu.test(topic)) ['movie', 'film', '电影'].forEach((term) => terms.add(term));
+  return [...terms].some((term) => term.length >= 2 && haystack.includes(term));
 }
 
 /**

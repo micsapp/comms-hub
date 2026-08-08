@@ -91,7 +91,7 @@ function toToolCall(raw: unknown): ToolCall | null {
  * If the seam works for Ollama it will work for the cloud providers.
  */
 export class OllamaProvider implements ChatProvider {
-  readonly id = 'ollama';
+  readonly id: string;
   readonly capabilities = {
     tools: true, // model-dependent in practice; gate per-model at M1
     vision: false,
@@ -100,9 +100,10 @@ export class OllamaProvider implements ChatProvider {
   };
 
   constructor(
+    id = 'ollama',
     private readonly baseUrl = config.ai.ollamaBaseUrl,
     private readonly defaultModel = config.ai.model,
-  ) {}
+  ) { this.id = id; }
 
   async *chat(req: ChatRequest): AsyncIterable<ChatChunk> {
     const res = await fetch(`${this.baseUrl}/api/chat`, {
